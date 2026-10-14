@@ -1,0 +1,732 @@
+<<<md>>>
+# Agents with LangChain — a data analyst that investigates
+
+**Week 12 · Session 2**
+
+Last session ended with a question a pipeline can't answer:
+
+> *"Why did Orbit's rating drop, and when?"*
+
+You can't write those steps down in advance. The next query depends on what the last one
+found. That's what an **agent** is for, and LangChain v1 builds one with a single function:
+**`create_agent`**.
+
+You already know everything underneath it:
+
+| Week 10 (by hand) | Week 11 (Agents SDK) | Week 12 (LangChain) |
+|---|---|---|
+| `while` loop | `Runner.run` | `create_agent(...).invoke` |
+| `TOOLS` + `DISPATCH` | `@function_tool` | `@tool` |
+| `messages` list | `Session` | a **checkpointer** + `thread_id` |
+| `max_steps` | `max_turns` | `ModelCallLimitMiddleware` |
+| input gate on `send_email` | `needs_approval` | `HumanInTheLoopMiddleware` |
+| summarise-and-drop | compaction session | `SummarizationMiddleware` |
+| guardrails | guardrails | **middleware** |
+
+**The project:** an analyst agent over six months of sales data. It investigates, draws
+charts, remembers the conversation, and needs a human's OK before it emails anyone.
+<<<code>>>
+%pip install -q "langchain==1.4.2" "langchain-openai==1.6.2" "langgraph==1.2.11" python-dotenv pandas matplotlib
+<<<code>>>
+import os, json, getpass
+from pathlib import Path
+from typing import Literal, Optional
+
+try:
+    from dotenv import load_dotenv, find_dotenv
+    load_dotenv(find_dotenv(usecwd=True) or Path.cwd().parent / ".env")
+except ImportError:
+    pass
+if not os.environ.get("OPENAI_API_KEY"):
+    os.environ["OPENAI_API_KEY"] = getpass.getpass("OpenAI API key: ")
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from IPython.display import Image, display
+from pydantic import BaseModel, Field
+
+from langchain.agents import create_agent
+from langchain.tools import tool
+
+# Anaconda 'base' fix (same as Week 11). httpx2 2.12+ decompresses brotli with output_buffer_limit=... as a keyword.
+# Anaconda's brotli 1.x exposes process() as a C function that rejects kwargs
+# ("TypeError: process() takes no keyword arguments"). Wrap it so OpenAI
+# Responses (which often arrive Content-Encoding: br) can be decoded.
+try:
+    import brotli as _brotli
+    from httpx2._decoders import BrotliDecoder as _BrotliDecoder
+    _probe = _brotli.Decompressor()
+    try:
+        _probe.process(b"", output_buffer_limit=1)
+    except TypeError:
+        _brotli_init = _BrotliDecoder.__init__
+        def _brotli_init_compat(self, *args, **kwargs):
+            _brotli_init(self, *args, **kwargs)
+            _impl = self._decompress
+            self._decompress = lambda data, output_buffer_limit=None, **_k: _impl(data)
+        _BrotliDecoder.__init__ = _brotli_init_compat
+except Exception:
+    pass
+
+MODEL = "openai:gpt-4.1-mini"
+print("ready")
+<<<md>>>
+## The data
+
+Six months of orders for three (fictional) Nimbus products across eight Indian cities.
+It's generated with a fixed seed, so everyone gets the same numbers — and it has a story
+hidden in it. We won't look for the story ourselves; the agent will.
+<<<code>>>
+def make_sales(seed=12, n=2400):
+    """Synthetic order data, Jan-Jun 2026. Deterministic for a given seed."""
+    rng = np.random.default_rng(seed)
+    products = {"Pulse X1": 2499, "Orbit": 3999, "Echo Bar": 1799}
+    cities = ["Bengaluru", "Mumbai", "Delhi", "Chennai", "Pune", "Hyderabad", "Kolkata", "Guwahati"]
+    city_w = [0.18, 0.18, 0.17, 0.12, 0.10, 0.11, 0.08, 0.06]
+    base_delivery = {"Bengaluru": 2, "Mumbai": 2, "Delhi": 2, "Chennai": 3, "Pune": 3, "Hyderabad": 3,
+                     "Kolkata": 5, "Guwahati": 9}
+    channels = ["Website", "Amazon", "Flipkart", "Retail"]
+    disc = {"Website": (0, 10), "Amazon": (5, 15), "Flipkart": (10, 25), "Retail": (0, 5)}
+    dates = pd.to_datetime("2026-01-01") + pd.to_timedelta(rng.integers(0, 181, n), unit="D")
+    rows = []
+    for i, d in enumerate(sorted(dates)):
+        p = rng.choice(list(products), p=[0.42, 0.28, 0.30])
+        c = rng.choice(cities, p=city_w)
+        ch = rng.choice(channels, p=[0.22, 0.34, 0.30, 0.14])
+        lo, hi = disc[ch]
+        dpct = int(rng.integers(lo, hi + 1))
+        units = int(rng.choice([1, 1, 1, 1, 2]))
+        dd = 0 if ch == "Retail" else max(1, int(base_delivery[c] + rng.integers(-1, 3)))
+        hidden = p == "Orbit" and pd.Timestamp("2026-03-05") <= d < pd.Timestamp("2026-04-10")
+        rating = int(np.clip(round(4.3 - (1.6 if hidden else 0) - 0.12 * max(0, dd - 3)
+                                   + rng.normal(0, 0.55)), 1, 5))
+        rows.append({"order_id": f"N{100000 + i}", "order_date": d.date().isoformat(), "product": p,
+                     "city": c, "channel": ch, "units": units, "unit_price_inr": products[p],
+                     "discount_pct": dpct, "revenue_inr": round(units * products[p] * (1 - dpct / 100)),
+                     "delivery_days": dd, "rating": rating, "returned": bool(rng.random() < (0.22 if hidden else 0.05))})
+    return pd.DataFrame(rows)
+
+
+df = make_sales()
+df["month"] = pd.to_datetime(df["order_date"]).dt.strftime("%Y-%m")
+df.to_csv("sales.csv", index=False)
+print(df.shape)
+df.head()
+<<<md>>>
+---
+# Part 1 — Tools an analyst can use safely
+
+The quick way to build a "chat with your CSV" agent is to give it a tool that **runs any
+Python it writes** against the dataframe. LangChain used to ship exactly that
+(`create_pandas_dataframe_agent`, now in `langchain_experimental`). It's rung 5 of Week 10's
+ladder: arbitrary code execution, on your machine, written by a model.
+
+We'll do it the safer way: **a few tools whose schemas only allow sensible questions.**
+`Literal` types mean the model *cannot* ask for a column that doesn't exist or a metric
+we don't compute. The schema is itself a guardrail.
+
+> **Two lessons from building this.** Our first `aggregate` returned bare numbers:
+> 1. The agent reported INR revenue as **"$255,336"**. It assumed dollars. Tool output must
+>    carry its own units; ours now says `INR`, `%` and `days`.
+> 2. It reported *"Guwahati: 60% of Orbit orders returned in March"* with **high
+>    confidence** — from about five orders. It never saw the group sizes. Ours now returns
+>    `n_orders` for every row, and the prompt forbids concluding from fewer than 20.
+>
+> Give the model the units and the denominator, or it will guess both.
+<<<code>>>
+Metric = Literal["revenue_inr", "orders", "units", "avg_rating", "return_rate_pct",
+                 "avg_delivery_days", "avg_discount_pct"]
+Dim = Literal["product", "city", "channel", "month"]
+UNITS = {"revenue_inr": "INR", "orders": "orders", "units": "units", "avg_rating": "stars (1-5)",
+         "return_rate_pct": "% of orders returned", "avg_delivery_days": "days",
+         "avg_discount_pct": "% discount"}
+
+
+def _filter(product=None, city=None, channel=None, month=None):
+    d = df
+    for col, val in [("product", product), ("city", city), ("channel", channel), ("month", month)]:
+        if val:
+            d = d[d[col] == val]
+    return d
+
+
+def _compute(d, metric, group_by):
+    g = d.groupby(group_by)
+    return {"revenue_inr": g["revenue_inr"].sum(), "orders": g.size(), "units": g["units"].sum(),
+            "avg_rating": g["rating"].mean().round(2), "return_rate_pct": (g["returned"].mean() * 100).round(1),
+            "avg_delivery_days": g["delivery_days"].mean().round(1),
+            "avg_discount_pct": g["discount_pct"].mean().round(1)}[metric]
+
+
+@tool
+def describe_data() -> str:
+    """Describe the sales dataset: columns, row count, date range and the values of each dimension.
+    Call this first if you are unsure what you can ask for."""
+    return (f"{len(df)} orders, {df['order_date'].min()} to {df['order_date'].max()}.\n"
+            f"products: {sorted(df['product'].unique())}\ncities: {sorted(df['city'].unique())}\n"
+            f"channels: {sorted(df['channel'].unique())}\nmonths: {sorted(df['month'].unique())}\n"
+            f"metrics: {list(UNITS)}. Money is in INR.")
+
+
+@tool
+def aggregate(metric: Metric, group_by: list[Dim], product: Optional[str] = None,
+              city: Optional[str] = None, channel: Optional[str] = None, month: Optional[str] = None) -> str:
+    """Compute one metric grouped by one or more dimensions, with optional filters.
+
+    Args:
+        metric: What to compute. Money is in INR.
+        group_by: Dimensions to group by, e.g. ["month"] or ["product", "city"].
+        product: Optional filter, e.g. "Orbit".
+        city: Optional filter, e.g. "Mumbai".
+        channel: Optional filter, e.g. "Flipkart".
+        month: Optional filter, "YYYY-MM".
+    """
+    d = _filter(product, city, channel, month)
+    if d.empty:
+        return "No orders match those filters. Call describe_data to see valid values."
+    table = pd.DataFrame({metric: _compute(d, metric, group_by),
+                          "n_orders": d.groupby(group_by).size()})
+    return f"{metric} ({UNITS[metric]}); n_orders = sample size per group\n{table.to_string()}"
+
+
+@tool
+def correlation(x: Literal["discount_pct", "delivery_days", "rating", "units", "revenue_inr"],
+                y: Literal["discount_pct", "delivery_days", "rating", "units", "revenue_inr"],
+                product: Optional[str] = None) -> str:
+    """Pearson correlation between two numeric columns (online orders only), optionally for one product."""
+    d = _filter(product)
+    d = d[d["channel"] != "Retail"]
+    r = d[[x, y]].corr().iloc[0, 1]
+    strength = "strong" if abs(r) > 0.5 else "moderate" if abs(r) > 0.2 else "weak"
+    return f"corr({x}, {y}) = {r:.3f} ({strength}), n={len(d)} online orders"
+
+
+Path("charts").mkdir(exist_ok=True)
+
+
+@tool
+def make_chart(metric: Metric, x: Dim, series: Optional[Dim] = None, product: Optional[str] = None,
+               kind: Literal["line", "bar"] = "line", title: str = "") -> str:
+    """Draw a chart of one metric and save it as a PNG. Returns the file path AND the plotted values.
+
+    Args:
+        metric: What to plot.
+        x: The x-axis dimension. Use "month" for trends over time.
+        series: Optional dimension to split into separate lines/bars, e.g. "product".
+        product: Optional filter.
+        kind: "line" for trends, "bar" for comparisons.
+        title: Chart title.
+    """
+    d = _filter(product)
+    data = _compute(d, metric, [x] + ([series] if series else []))
+    if series:
+        data = data.unstack(series)
+    fig, ax = plt.subplots(figsize=(7, 3.6))
+    data.plot(kind=kind, ax=ax, **({"marker": "o"} if kind == "line" else {}))
+    ax.set_title(title or f"{metric} by {x}")
+    ax.set_ylabel(UNITS[metric])
+    ax.grid(alpha=0.3)
+    path = f"charts/{metric}_by_{x}{'_' + series if series else ''}{'_' + product if product else ''}.png".replace(" ", "_")
+    fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
+    # The model can't SEE the PNG. Return the numbers it shows, or the model will
+    # describe a chart it never looked at.
+    return f"Saved chart to {path}. It plots these values ({UNITS[metric]}):\n{data.round(2).to_string()}"
+
+
+TOOLS = [describe_data, aggregate, correlation, make_chart]
+print(aggregate.invoke({"metric": "avg_rating", "group_by": ["product"]}))
+<<<md>>>
+---
+# Part 2 — `create_agent`
+
+One call. Model, tools, system prompt. It returns a **LangGraph graph** — the same loop you
+wrote in Week 10, drawn as `model → tools → model → … → end`. (Next week you'll draw such
+graphs yourself.)
+<<<code>>>
+analyst = create_agent(
+    MODEL,
+    tools=TOOLS,
+    system_prompt="You are a data analyst for Nimbus electronics. Use tools for every number.",
+)
+
+print("nodes:", list(analyst.get_graph().nodes))
+
+
+def show_steps(result):
+    """Print the trajectory: every tool call, and the final answer."""
+    msgs = result["messages"]
+    for m in msgs:
+        for tc in getattr(m, "tool_calls", None) or []:
+            print(f"  ACTION  {tc['name']}({json.dumps(tc['args'])})")
+    calls = sum(len(getattr(m, 'tool_calls', None) or []) for m in msgs)
+    print(f"\n  {calls} tool call(s), {len(msgs)} messages")
+    print("\n" + msgs[-1].content)
+
+
+result = analyst.invoke({"messages": [{"role": "user", "content": "Why did Orbit's rating drop, and when?"}]})
+show_steps(result)
+<<<md>>>
+The input and the output are both **state**: a dict with a `messages` list. `invoke` takes
+the conversation in and returns it with the agent's work appended. That's your Week 10
+`messages` list, living inside a graph.
+
+### Read the answer critically
+
+It probably found **when** — March — in a single call, then *speculated* about **why**
+("it might be due to…"). One query, then it stopped. It's an **under-investigating** agent.
+The tools could answer "why". Nothing told it to keep digging.
+
+That's a prompt problem, and you know the fix from Week 10: an investigation policy and a
+stopping condition.
+<<<code>>>
+ANALYST_PROMPT = """You are a senior data analyst for Nimbus, an Indian consumer-electronics brand.
+
+DATA
+- Orders from 2026-01-01 to 2026-06-30 ("H1 2026"). Months are written "YYYY-MM", e.g. "2026-03".
+- Products: Pulse X1 (earbuds), Orbit (smartwatch), Echo Bar (speaker). Money is in INR.
+
+INVESTIGATION POLICY
+- To explain a change in a metric, first find WHEN it changed, then test causes:
+  compare returns, delivery times, channels, cities and discounts over the same period.
+- Narrow down: if one product or month stands out, check whether the change is confined to it.
+- Every number you state must come from a tool result in this conversation.
+- Check n_orders. Never draw a conclusion from a group with fewer than 20 orders; call it
+  "too few orders to tell".
+
+STOPPING CONDITION
+- Stop when the evidence points to one explanation, or when you've ruled out the obvious
+  causes. Say which causes you ruled out.
+
+OUTPUT
+- Lead with the answer in one sentence. Then the evidence, with numbers. Money is in INR.
+- If the data can't show the root cause (e.g. a firmware bug), say what data would."""
+
+analyst = create_agent(MODEL, tools=TOOLS, system_prompt=ANALYST_PROMPT)
+result = analyst.invoke({"messages": [{"role": "user", "content": "Why did Orbit's rating drop, and when?"}]})
+show_steps(result)
+<<<md>>>
+Same model, same tools, same question — and now it tests causes, rules things out, and
+should notice the drop is confined to Orbit, starts in March, comes with a **return
+spike**, and recovers by May. That pattern points at a product problem in one window
+(a bad batch or a bad update), not at delivery or pricing. The data can't prove it was
+firmware, and a good answer says so.
+
+**The prompt did the work.** Week 10's six-block system prompt is still the highest-return
+fix for a weak agent.
+
+> **Notice the `DATA` block.** Without it, the agent asked for month `"2023-01"` — it guessed
+> the year from its training data, got "no orders", and burned calls recovering. In the
+> capstone that spiral hit the call limit before it answered anything. Tell the agent what
+> your data covers. It's Week 10's date wall, again.
+
+---
+# Part 3 — Watching it think: streaming
+
+`stream(..., stream_mode="updates")` yields one event per step: the model deciding, the
+tools running. That's what powers a live "thinking…" UI.
+<<<code>>>
+question = {"messages": [{"role": "user", "content": "Which city has the slowest delivery, and does it hurt ratings?"}]}
+for step in analyst.stream(question, stream_mode="updates"):
+    node, update = next(iter(step.items()))
+    last = update["messages"][-1]
+    if getattr(last, "tool_calls", None):
+        print(f"[{node}] wants: " + ", ".join(tc["name"] for tc in last.tool_calls))
+    elif node == "tools":
+        print(f"[{node}] returned: {last.content[:90]!r}")
+    else:
+        print(f"[{node}] answer:\n{last.content}")
+<<<md>>>
+---
+# Part 4 — Structured findings
+
+`response_format` makes the agent's *final* answer a typed object — the same idea as
+`output_type` last week. Here, a finding a dashboard or a ticket system can consume.
+<<<code>>>
+class Finding(BaseModel):
+    headline: str = Field(description="One sentence: what happened")
+    evidence: list[str] = Field(description="Each item quotes a number from a tool result")
+    ruled_out: list[str] = Field(description="Causes the data does NOT support")
+    likely_cause: str
+    confidence: Literal["low", "medium", "high"]
+    next_step: str
+
+
+structured_analyst = create_agent(MODEL, tools=TOOLS, system_prompt=ANALYST_PROMPT, response_format=Finding)
+out = structured_analyst.invoke({"messages": [{"role": "user", "content": "Investigate Orbit's return rate over time."}]})
+finding = out["structured_response"]
+print(finding.model_dump_json(indent=2))
+<<<md>>>
+---
+# Part 5 — Memory: checkpointers and threads
+
+Add a **checkpointer** and the agent saves its state after every step, keyed by a
+`thread_id`. The next `invoke` on the same thread continues the conversation. This is
+Week 11's `Session`, and what `ConversationBufferMemory` used to do — except it saves the
+*whole graph state*, which is also what makes pausing for a human possible (Part 7).
+<<<code>>>
+from langgraph.checkpoint.memory import InMemorySaver
+
+chat_analyst = create_agent(MODEL, tools=TOOLS, system_prompt=ANALYST_PROMPT, checkpointer=InMemorySaver())
+thread = {"configurable": {"thread_id": "priya-monday"}}
+
+for turn in ["Revenue by product for the whole period?",
+             "Now just for Mumbai.",
+             "Which of those three grew fastest from January to June in Mumbai?"]:
+    r = chat_analyst.invoke({"messages": [{"role": "user", "content": turn}]}, thread)
+    print(f"YOU:   {turn}\nAGENT: {r['messages'][-1].content}\n")
+<<<code>>>
+# A different thread is a different conversation.
+other = chat_analyst.invoke({"messages": [{"role": "user", "content": "Now just for Mumbai."}]},
+                            {"configurable": {"thread_id": "someone-else"}})
+print("new thread ->", other["messages"][-1].content[:200])
+print("\nmessages stored on priya-monday:",
+      len(chat_analyst.get_state(thread).values["messages"]))
+<<<md>>>
+`InMemorySaver` forgets everything when the kernel restarts. For real persistence, swap it
+for `SqliteSaver` or `PostgresSaver` from `langgraph-checkpoint-*` — nothing else changes.
+
+---
+# Part 6 — Charts
+
+The agent picks the chart; our tool draws it. Because `make_chart` only accepts valid
+metrics and dimensions, the agent can't produce a nonsense plot.
+<<<code>>>
+r = analyst.invoke({"messages": [{"role": "user", "content":
+    "Chart the average rating by month for each product, so I can see which one had a problem."}]})
+show_steps(r)
+for chart in sorted(Path("charts").glob("*.png")):
+    display(Image(filename=str(chart)))
+<<<md>>>
+---
+# Part 7 — Middleware: where the guardrails live now
+
+Middleware wraps the agent loop. Each one hooks in **before or after the model call**, or
+**around a tool call**, and can change the request, block it, or pause for a human. It's
+where LangChain v1 put everything the Agents SDK calls guardrails, limits and approvals.
+
+| Middleware | Week 10/11 equivalent |
+|---|---|
+| `ModelCallLimitMiddleware`, `ToolCallLimitMiddleware` | `max_steps` / `max_turns` |
+| `SummarizationMiddleware` | summarise-and-drop / compaction |
+| `PIIMiddleware` | input guardrail for PII |
+| `HumanInTheLoopMiddleware` | `needs_approval` |
+| `ToolErrorMiddleware` | what the model is told when a tool fails |
+| `@before_model`, `@after_model`, `@dynamic_prompt` | your own guardrails and dynamic instructions |
+
+## 7a. Budgets
+<<<code>>>
+from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+
+budgeted = create_agent(
+    MODEL, tools=TOOLS, system_prompt=ANALYST_PROMPT,
+    middleware=[ModelCallLimitMiddleware(run_limit=3, exit_behavior="end"),
+                ToolCallLimitMiddleware(tool_name="make_chart", run_limit=1)],
+)
+r = budgeted.invoke({"messages": [{"role": "user", "content":
+    "Do a complete analysis of every product, every city and every channel, with charts for each."}]})
+
+tool_msgs = [m for m in r["messages"] if m.type == "tool"]
+blocked = [m for m in tool_msgs if "limit exceeded" in str(m.content).lower()]
+model_calls = sum(1 for m in r["messages"] if m.type == "ai")
+print(f"model calls        : {model_calls}")
+print(f"tool calls executed: {len(tool_msgs) - len(blocked)}")
+print(f"tool calls blocked : {len(blocked)}  (all make_chart after the first)")
+print("\nfinal message:", r["messages"][-1].content[:200])
+<<<md>>>
+Two things happened:
+
+- **The chart limit worked.** The model asked for a burst of charts; one ran, and every other
+  `make_chart` call got *"Tool call limit exceeded. Do not call 'make_chart' again."*
+- **The model-call limit did *not* cap the work.** Look at the ratio: a handful of model calls,
+  dozens of tool calls. One model call can request twenty tools in parallel.
+
+So a `ModelCallLimitMiddleware` is Week 10's `max_steps`, but **it is not a cost cap**. Put
+limits on the tools that cost money or time as well. `exit_behavior="end"` stops gracefully
+instead of raising.
+
+## 7b. PII — and how redaction broke our first version
+
+`PIIMiddleware` finds emails, card numbers, IPs and more, and can `redact`, `mask`, `hash`
+or `block` them before the model sees them. Here's what happened when we first combined it
+with an email tool:
+<<<code>>>
+from langchain.agents.middleware import PIIMiddleware, HumanInTheLoopMiddleware
+from langgraph.types import Command
+
+SENT = []
+
+
+@tool
+def send_report(to: str, subject: str, body: str) -> str:
+    """Email a finished analysis to a colleague."""
+    SENT.append(to)
+    return f"Sent '{subject}' to {to}."
+
+
+naive = create_agent(
+    MODEL, tools=TOOLS + [send_report], system_prompt=ANALYST_PROMPT, checkpointer=InMemorySaver(),
+    middleware=[PIIMiddleware("email", strategy="redact", apply_to_input=True),
+                HumanInTheLoopMiddleware(interrupt_on={"send_report": True})],
+)
+cfg = {"configurable": {"thread_id": "naive"}}
+r = naive.invoke({"messages": [{"role": "user", "content":
+    "Get Orbit's average rating by month and email a short summary to priya.sharma@nimbus.in"}]}, cfg)
+
+print("what the model saw:", [m.content for m in r["messages"] if m.type == "human"][0])
+pending = r["__interrupt__"][0].value["action_requests"][0]
+print("approval screen   :", pending["name"], "->", pending["args"]["to"])
+
+r = naive.invoke(Command(resume={"decisions": [{"type": "approve"}]}), cfg)   # a busy human clicks approve
+print("actually sent to  :", SENT[-1])
+<<<md>>>
+Read those three lines slowly.
+
+1. The redaction worked: the model never saw Priya's address.
+2. So the model addressed the email to **`[REDACTED_EMAIL]`**.
+3. And the approval screen showed `[REDACTED_EMAIL]` — and **a human approved it anyway**.
+
+Every safety layer did its job, and the task silently failed. Redaction removed data the
+task *needed*, and an approval screen showing a placeholder gave the approver nothing real
+to check.
+
+**The fix is design, not a setting:** don't let the address into the chat at all. The user
+says *"email Priya"*; a tool looks her up in a directory, in code. The model only ever
+handles names.
+<<<code>>>
+DIRECTORY = {"priya": "priya.sharma@nimbus.in", "arjun": "arjun.menon@nimbus.in",
+             "product team": "product-team@nimbus.in"}
+
+
+@tool
+def email_colleague(name: str, subject: str, body: str) -> str:
+    """Email a finished analysis to a colleague BY NAME, e.g. "Priya" or "product team".
+    The address is looked up from the company directory -- never ask for or type an address."""
+    address = DIRECTORY.get(name.strip().lower())
+    if not address:
+        return f"No colleague called '{name}'. Known: {', '.join(n.title() for n in DIRECTORY)}"
+    SENT.append(address)
+    return f"Sent '{subject}' to {name.title()} ({address})."
+
+
+safe = create_agent(
+    MODEL, tools=TOOLS + [email_colleague], system_prompt=ANALYST_PROMPT, checkpointer=InMemorySaver(),
+    middleware=[PIIMiddleware("email", strategy="redact", apply_to_input=True),
+                HumanInTheLoopMiddleware(interrupt_on={"email_colleague": True})],
+)
+cfg = {"configurable": {"thread_id": "safe"}}
+r = safe.invoke({"messages": [{"role": "user", "content":
+    "Get Orbit's average rating by month and email a short summary to Priya."}]}, cfg)
+pending = r["__interrupt__"][0].value["action_requests"][0]
+print("approval screen:", pending["name"], "->", pending["args"]["name"])
+print("subject        :", pending["args"]["subject"])
+<<<md>>>
+Now the approver sees a *real* recipient ("Priya") and the actual content. The address
+lives in your directory, not in the chat, and PII redaction stays on for anything a user
+pastes in.
+
+## 7c. Human in the loop: approve, edit or reject
+
+`HumanInTheLoopMiddleware` pauses the graph before the tool runs. The paused run returns
+`__interrupt__`; you resume with a **decision**. Besides approve and reject, a human can
+**edit** the arguments — fix the subject line, tone down the body — before it goes.
+<<<code>>>
+edited = dict(pending["args"])
+edited["subject"] = "Orbit ratings: March dip — please review before Thursday"
+
+r = safe.invoke(Command(resume={"decisions": [
+        {"type": "edit", "edited_action": {"name": "email_colleague", "args": edited}}]}), cfg)
+tool_results = [m.content for m in r["messages"] if m.type == "tool"]
+print(tool_results[-1])
+print("\n" + r["messages"][-1].content)
+<<<md>>>
+A rejection works the same way, with a reason:
+`{"type": "reject", "message": "Don't send yet, numbers need checking"}`. The model is
+told the tool didn't run and why.
+
+This works because the checkpointer saved the whole paused state. It could resume a
+minute later or a day later, in another process — exactly like last week's `RunState`.
+
+## 7d. Your own middleware
+
+The built-ins cover the common cases. For anything else, a decorator hooks a function
+into the loop. Here, `@dynamic_prompt` adds today's date and the user's role to the system
+prompt on every call, and `@before_model` counts the calls.
+<<<code>>>
+from dataclasses import dataclass
+from datetime import date
+from langchain.agents.middleware import dynamic_prompt, before_model, ModelRequest
+
+
+@dataclass
+class Analyst:
+    name: str
+    role: Literal["intern", "manager"]
+
+
+CALLS = {"n": 0}
+
+
+@before_model
+def count_calls(state, runtime):
+    CALLS["n"] += 1
+    return None                       # returning None means "change nothing"
+
+
+@dynamic_prompt
+def personalised(request: ModelRequest) -> str:
+    who = request.runtime.context
+    extra = ("Keep it to 3 bullet points; they want the headline."
+             if who.role == "manager" else "Explain your method step by step; they are learning.")
+    return f"{ANALYST_PROMPT}\n\nToday is {date.today():%d %B %Y}. You're helping {who.name} ({who.role}). {extra}"
+
+
+custom = create_agent(MODEL, tools=TOOLS, middleware=[count_calls, personalised], context_schema=Analyst)
+for person in [Analyst("Priya", "manager"), Analyst("Rahul", "intern")]:
+    CALLS["n"] = 0
+    r = custom.invoke({"messages": [{"role": "user", "content": "How did returns change for Orbit?"}]},
+                      context=person)
+    print(f"--- {person.name} ({person.role}) · {CALLS['n']} model calls ---\n{r['messages'][-1].content}\n")
+<<<md>>>
+Same agent, same question, two different answers, because the prompt was built from
+**context** at run time. `context=` is last week's context object: data for your code and
+prompts, not something the user can edit.
+
+## 7e. When a tool throws — the opposite default from last week
+
+We found this by accident: a bug in our chart tool raised an exception, and **the whole
+agent run crashed.** Last week's Agents SDK does the opposite — it catches the exception
+and sends its text to the model ("An error occurred… Please try again").
+
+Neither is wrong. They're different bets:
+
+| | Agents SDK (Week 11) | LangChain v1 |
+|---|---|---|
+| A tool raises | the model is told the error text | the run **halts** |
+| Risk | internal details (hosts, tokens) reach the model; "try again" loops | one flaky API kills a whole conversation |
+| You control it with | `failure_error_function` | `ToolErrorMiddleware(on_error=...)` |
+<<<code>>>
+from langchain.agents.middleware import ToolErrorMiddleware
+
+
+@tool
+def live_stock(product: str) -> str:
+    """Current warehouse stock for a product, from the inventory service."""
+    raise ConnectionError("inventory-api.internal:8443 timed out (auth=svc-token-9f2c)")
+
+
+fragile = create_agent(MODEL, tools=[live_stock], system_prompt="Answer stock questions with the tool.")
+try:
+    fragile.invoke({"messages": [{"role": "user", "content": "How many Orbits are in stock?"}]})
+except ConnectionError as e:
+    print("The whole run crashed:", e)
+
+
+def friendly(exc, request):
+    """Decide exactly what the model sees. Returning None lets the exception propagate."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return (f"The {request.tool_call['name']} service is unavailable right now. "
+                "Tell the user to try again later. Do not retry.")
+    return None                      # unexpected bugs still crash -- loudly, on purpose
+
+
+resilient = create_agent(MODEL, tools=[live_stock], system_prompt="Answer stock questions with the tool.",
+                         middleware=[ToolErrorMiddleware(on_error=friendly)])
+r = resilient.invoke({"messages": [{"role": "user", "content": "How many Orbits are in stock?"}]})
+print("\nWith ToolErrorMiddleware:", r["messages"][-1].content)
+print("Leaked the internal host or token to the model?",
+      any("svc-token" in str(m.content) or "internal:8443" in str(m.content) for m in r["messages"]))
+<<<md>>>
+Look at the exception text: an internal hostname and a token. Under the SDK's default, that
+string goes straight into the model's context. Here, *you* chose the message: expected
+outages become a polite answer with "do not retry" (Week 11's loop, prevented), and genuine
+bugs still crash, so you find them.
+
+---
+# Part 8 — Capstone: the Nimbus analyst
+
+Everything from today in one agent: safe tools, the investigation prompt, memory, a budget,
+PII redaction, a gated email, and summarisation to keep long sessions within the context
+window.
+<<<code>>>
+from langchain.agents.middleware import SummarizationMiddleware
+
+nimbus_analyst = create_agent(
+    MODEL,
+    tools=TOOLS + [email_colleague],
+    system_prompt=ANALYST_PROMPT,
+    checkpointer=InMemorySaver(),
+    middleware=[
+        PIIMiddleware("email", strategy="redact", apply_to_input=True),
+        ModelCallLimitMiddleware(run_limit=15, exit_behavior="end"),
+        SummarizationMiddleware(model="openai:gpt-4.1-nano", trigger=("messages", 30), keep=("messages", 10)),
+        HumanInTheLoopMiddleware(interrupt_on={"email_colleague": True}),
+        ToolErrorMiddleware(on_error=friendly),
+    ],
+)
+
+
+def ask(question, thread_id="capstone", approve=True):
+    cfg = {"configurable": {"thread_id": thread_id}}
+    r = nimbus_analyst.invoke({"messages": [{"role": "user", "content": question}]}, cfg)
+    while "__interrupt__" in r:
+        req = r["__interrupt__"][0].value["action_requests"][0]
+        print(f"   [approval] {req['name']} -> {req['args'].get('name')}: {req['args'].get('subject')}")
+        print(f"              body: {req['args'].get('body', '')[:220]!r}")    # approve the CONTENT
+        decision = {"type": "approve"} if approve else {"type": "reject", "message": "Not now."}
+        r = nimbus_analyst.invoke(Command(resume={"decisions": [decision]}), cfg)
+    print(f"YOU:   {question}\nAGENT: {r['messages'][-1].content}\n")
+
+
+ask("Give me the headline numbers for H1: revenue, orders and average rating by product.")
+ask("Orbit's rating looks off in that list. What happened, and when?")
+ask("Is delivery time a factor anywhere? My email is ops.lead@nimbus.in if you need to reach me.")
+ask("Great. Chart Orbit's rating and return rate by month, then email the product team a summary.")
+print("emails sent:", SENT[-1:])
+<<<md>>>
+> ### ⚠️ The worst bug we hit building this notebook
+> Our first capstone emailed the product team that Orbit showed *"stable ratings around 3.9
+> stars and no dramatic spikes in return rates"* — the **opposite** of the truth — and the
+> email was approved.
+>
+> `make_chart` returned only a file path. **The model can't see the PNG it made**, so it
+> described a chart it never looked at, using the H1 average from earlier in the
+> conversation. And our approval screen showed only the subject line, so the human had
+> nothing to catch it with.
+>
+> Two fixes, both above: tools that make things for humans **also return what's in them**
+> to the model, and approval screens **show the content** being approved.
+
+Look for five things in that transcript:
+
+1. **Memory** — "in that list" and "great" only work on a thread.
+2. **Investigation** — the Orbit answer tests causes, not just dates.
+3. **PII** — the ops lead's pasted email never reached the model.
+4. **Approval** — the email waited for a decision, showing a real recipient.
+5. **Units** — revenue in INR, not dollars.
+
+## What `create_agent` is, really
+
+You built this loop by hand in Week 10. `create_agent` is that loop as a **LangGraph
+graph**, with middleware hooks at each step and a checkpointer saving state between steps.
+Next week you'll stop using the prebuilt graph and **draw your own**.
+
+---
+## Exercises
+
+**1. A new tool.** Add `top_n(metric, dim, n)` for "top 5 cities by revenue". Does the agent
+use it without being told?
+
+**2. Break the schema guardrail.** Change `aggregate`'s `metric` to a plain `str`. Ask for
+"profit margin". What does the agent do now that nothing stops it?
+
+**3. Model fallback.** Add `ModelFallbackMiddleware("openai:gpt-4.1-nano")` and point
+`MODEL` at a model name that doesn't exist. Does the run survive?
+
+**4. Reject with feedback.** Reject an email with `"make it 3 lines and add the chart path"`.
+Does the agent revise and ask again?
+
+**5. Evaluate it.** Write 5 questions with known answers (hint: the Orbit story, the slowest
+city) and run them through Week 10's `evaluate()` with trajectory checks.

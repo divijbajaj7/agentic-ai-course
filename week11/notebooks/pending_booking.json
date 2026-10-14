@@ -1,0 +1,374 @@
+{
+  "$schemaVersion": "1.17",
+  "current_turn": 1,
+  "current_agent": {
+    "name": "Booking Desk"
+  },
+  "original_input": "Book 6E-512 for Ravi Kumar.",
+  "pending_input": [],
+  "model_responses": [
+    {
+      "usage": {
+        "requests": 1,
+        "input_tokens": 207,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 28,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "total_tokens": 235,
+        "request_usage_entries": []
+      },
+      "output": [
+        {
+          "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+          "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+          "name": "book_flight",
+          "type": "function_call",
+          "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+          "status": "completed"
+        }
+      ],
+      "response_id": "resp_0a84ad81f8a10be0006aca6b71e1f887d094348fc6488dd11c",
+      "request_id": "req_4834428b2f794464b7a3094e28596d07"
+    }
+  ],
+  "context": {
+    "usage": {
+      "requests": 1,
+      "input_tokens": 207,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 28,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "total_tokens": 235,
+      "request_usage_entries": [
+        {
+          "input_tokens": 207,
+          "output_tokens": 28,
+          "total_tokens": 235,
+          "input_tokens_details": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0
+          },
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    },
+    "approvals": {},
+    "tool_invocations": {
+      "call_nbaxgNrpLvzdLJCkTMTIyrtf": {
+        "type": "function_call",
+        "approval_scope": "5b683ecca928fa1327f6ea9b07d662648b872f43bdb133479defeb2f584a2380",
+        "fingerprint": "789fe356304d1afe1437db496e5a719aeacc12720980553b3e50925d191ac5ec",
+        "executed": false,
+        "completed": false
+      }
+    },
+    "context": null,
+    "context_meta": {
+      "original_type": "none",
+      "serialized_via": "none",
+      "requires_deserializer": false,
+      "omitted": false
+    }
+  },
+  "tool_use_tracker": {
+    "Booking Desk": [
+      "book_flight"
+    ]
+  },
+  "max_turns": 10,
+  "no_active_agent_run": true,
+  "input_guardrail_results": [],
+  "output_guardrail_results": [],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "conversation_id": null,
+  "previous_response_id": null,
+  "auto_previous_response_id": false,
+  "generated_prompt_cache_key": "agents-sdk:run:362307ce128d4719b9294a2b38da0b51",
+  "reasoning_item_id_policy": null,
+  "nested_history_owned_session_item_refs": [],
+  "generated_session_item_indexes": [
+    0,
+    1
+  ],
+  "current_response_generated_item_ownership": {
+    "start": 0,
+    "end": 2,
+    "interruptions": [
+      1
+    ]
+  },
+  "generated_items": [
+    {
+      "type": "tool_call_item",
+      "raw_item": {
+        "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+        "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+        "name": "book_flight",
+        "type": "function_call",
+        "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+        "status": "completed"
+      },
+      "agent": {
+        "name": "Booking Desk"
+      },
+      "tool_name": "book_flight",
+      "description": "Book a flight for a passenger and charge the card on file.",
+      "tool_origin": {
+        "type": "function"
+      }
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {
+        "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+        "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+        "name": "book_flight",
+        "type": "function_call",
+        "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+        "status": "completed"
+      },
+      "agent": {
+        "name": "Booking Desk"
+      },
+      "tool_name": "book_flight",
+      "tool_lookup_key": {
+        "kind": "bare",
+        "name": "book_flight"
+      },
+      "tool_origin": {
+        "type": "function"
+      }
+    }
+  ],
+  "session_items": [
+    {
+      "type": "tool_call_item",
+      "raw_item": {
+        "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+        "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+        "name": "book_flight",
+        "type": "function_call",
+        "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+        "status": "completed"
+      },
+      "agent": {
+        "name": "Booking Desk"
+      },
+      "tool_name": "book_flight",
+      "description": "Book a flight for a passenger and charge the card on file.",
+      "tool_origin": {
+        "type": "function"
+      }
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {
+        "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+        "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+        "name": "book_flight",
+        "type": "function_call",
+        "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+        "status": "completed"
+      },
+      "agent": {
+        "name": "Booking Desk"
+      },
+      "tool_name": "book_flight",
+      "tool_lookup_key": {
+        "kind": "bare",
+        "name": "book_flight"
+      },
+      "tool_origin": {
+        "type": "function"
+      }
+    }
+  ],
+  "current_step": {
+    "type": "next_step_interruption",
+    "data": {
+      "interruptions": [
+        {
+          "type": "tool_approval_item",
+          "raw_item": {
+            "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+            "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+            "name": "book_flight",
+            "type": "function_call",
+            "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+            "status": "completed"
+          },
+          "agent": {
+            "name": "Booking Desk"
+          },
+          "tool_name": "book_flight",
+          "tool_origin": {
+            "type": "function"
+          },
+          "tool_lookup_key": {
+            "kind": "bare",
+            "name": "book_flight"
+          }
+        }
+      ],
+      "response_accepted": false,
+      "llm_end_hooks_started": true
+    }
+  },
+  "last_model_response": {
+    "usage": {
+      "requests": 1,
+      "input_tokens": 207,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 28,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "total_tokens": 235,
+      "request_usage_entries": []
+    },
+    "output": [
+      {
+        "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+        "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+        "name": "book_flight",
+        "type": "function_call",
+        "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+        "status": "completed"
+      }
+    ],
+    "response_id": "resp_0a84ad81f8a10be0006aca6b71e1f887d094348fc6488dd11c",
+    "request_id": "req_4834428b2f794464b7a3094e28596d07"
+  },
+  "last_processed_response": {
+    "new_items": [
+      {
+        "type": "tool_call_item",
+        "raw_item": {
+          "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+          "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+          "name": "book_flight",
+          "type": "function_call",
+          "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+          "status": "completed"
+        },
+        "agent": {
+          "name": "Booking Desk"
+        },
+        "tool_name": "book_flight",
+        "description": "Book a flight for a passenger and charge the card on file.",
+        "tool_origin": {
+          "type": "function"
+        }
+      }
+    ],
+    "tools_used": [
+      "book_flight"
+    ],
+    "functions": [
+      {
+        "tool_call": {
+          "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+          "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+          "name": "book_flight",
+          "type": "function_call",
+          "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+          "status": "completed"
+        },
+        "tool": {
+          "name": "book_flight",
+          "lookupKey": {
+            "kind": "bare",
+            "name": "book_flight"
+          },
+          "description": "Book a flight for a passenger and charge the card on file.",
+          "paramsJsonSchema": {
+            "properties": {
+              "flight_id": {
+                "description": "e.g. \"QP-1375\".",
+                "title": "Flight Id",
+                "type": "string"
+              },
+              "passenger_name": {
+                "description": "full name as on the ID.",
+                "title": "Passenger Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "flight_id",
+              "passenger_name"
+            ],
+            "title": "book_flight_args",
+            "type": "object",
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "computer_actions": [],
+    "custom_tool_actions": [],
+    "local_shell_actions": [],
+    "shell_actions": [],
+    "apply_patch_actions": [],
+    "handoffs": [],
+    "mcp_approval_requests": [],
+    "interruptions": [
+      {
+        "type": "tool_approval_item",
+        "raw_item": {
+          "arguments": "{\"flight_id\":\"6E-512\",\"passenger_name\":\"Ravi Kumar\"}",
+          "call_id": "call_nbaxgNrpLvzdLJCkTMTIyrtf",
+          "name": "book_flight",
+          "type": "function_call",
+          "id": "fc_0a84ad81f8a10be0006aca6b729a4c87d0b13869339b9d8fb6",
+          "status": "completed"
+        },
+        "agent": {
+          "name": "Booking Desk"
+        },
+        "tool_name": "book_flight",
+        "tool_origin": {
+          "type": "function"
+        },
+        "tool_lookup_key": {
+          "kind": "bare",
+          "name": "book_flight"
+        }
+      }
+    ]
+  },
+  "current_turn_persisted_item_count": 0,
+  "trace": {
+    "object": "trace",
+    "id": "trace_c8950f16fd434bac9e3dccb3712ff6d1",
+    "workflow_name": "Agent workflow"
+  }
+}

@@ -1,0 +1,652 @@
+<<<md>>>
+# Teams of agents
+
+**Week 13 · Session 3**
+
+One agent with twenty tools gets confused. The fix is the same one teams use: split the work.
+LangGraph gives you three building blocks for that:
+
+| Block | What it does | You'd use it for |
+|---|---|---|
+| **`Send`** | fan one step out into N parallel copies, then gather the results | "write these 4 sections", "grade these 50 reviews" |
+| **Subgraphs** | a whole graph used as one node | a reusable "research → write → fact-check" unit |
+| **A supervisor** | a model that decides which specialist works next | open-ended jobs where the order isn't known |
+
+And one decision: **workflow or supervisor?** If you know the steps, draw them (Session 1).
+If you don't, let a supervisor pick. Today you'll build both and see the difference.
+
+**Today's project:** a Nimbus blog-writing team. An editor plans the post, a human approves
+the outline, section writers work **in parallel**, each with its own fact-checker, and nothing
+is published until a human signs it off.
+<<<code>>>
+%pip install -q "langchain==1.4.2" "langchain-openai==1.6.2" "langgraph==1.2.11" python-dotenv
+<<<code>>>
+import os, json, time, operator, getpass
+from pathlib import Path
+from typing import Annotated, Literal, TypedDict
+
+try:
+    from dotenv import load_dotenv, find_dotenv
+    load_dotenv(find_dotenv(usecwd=True) or Path.cwd().parent / ".env")
+except ImportError:
+    pass
+if not os.environ.get("OPENAI_API_KEY"):
+    os.environ["OPENAI_API_KEY"] = getpass.getpass("OpenAI API key: ")
+
+# Anaconda 'base' fix (same as Week 11). httpx2 2.12+ decompresses brotli with output_buffer_limit=... as a keyword.
+# Anaconda's brotli 1.x exposes process() as a C function that rejects kwargs
+# ("TypeError: process() takes no keyword arguments"). Wrap it so OpenAI
+# Responses (which often arrive Content-Encoding: br) can be decoded.
+try:
+    import brotli as _brotli
+    from httpx2._decoders import BrotliDecoder as _BrotliDecoder
+    _probe = _brotli.Decompressor()
+    try:
+        _probe.process(b"", output_buffer_limit=1)
+    except TypeError:
+        _brotli_init = _BrotliDecoder.__init__
+        def _brotli_init_compat(self, *args, **kwargs):
+            _brotli_init(self, *args, **kwargs)
+            _impl = self._decompress
+            self._decompress = lambda data, output_buffer_limit=None, **_k: _impl(data)
+        _BrotliDecoder.__init__ = _brotli_init_compat
+except Exception:
+    pass
+
+from pydantic import BaseModel, Field
+from IPython.display import Image, Markdown, display
+from langgraph.graph import StateGraph, START, END, MessagesState
+from langgraph.types import Send, Command, interrupt
+from langgraph.checkpoint.memory import InMemorySaver
+from langchain.chat_models import init_chat_model
+from langchain.agents import create_agent
+from langchain.messages import AIMessage
+from langchain.tools import tool
+from langchain_openai import OpenAIEmbeddings
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_core.documents import Document
+
+MODEL = "openai:gpt-4.1-mini"
+llm = init_chat_model(MODEL, temperature=0)
+
+
+def draw(graph, xray=False):
+    """Show a compiled graph as a picture (needs internet), or as Mermaid text without it."""
+    try:
+        display(Image(graph.get_graph(xray=xray).draw_mermaid_png()))
+    except Exception:
+        print(graph.get_graph(xray=xray).draw_mermaid())
+
+
+print("ready")
+<<<md>>>
+The Nimbus knowledge base again — with the incident report and product notes the writers
+will need later.
+<<<code>>>
+KB = {
+    "returns-policy": "Returns within 7 days of delivery for a full refund. Defective products are replaced within "
+                      "10 working days. Nimbus arranges FREE courier pickup; never ask customers to pay shipping.",
+    "warranty-policy": "12-month warranty covering manufacturing defects. Liquid damage beyond the IP rating is not covered.",
+    "orbit-product": "Orbit is Nimbus's smartwatch: 1.4-inch AMOLED screen, up to 7 days of battery, heart-rate and "
+                     "SpO2 sensors, 5 ATM water resistance. Price INR 3999.",
+    "smart-charging": "Smart charging learns your routine and holds the Orbit's battery at 80% overnight, finishing "
+                      "the charge to 100% shortly before you usually wake up. It reduces long-term battery wear.",
+    "orbit-incident-2026-03": "Incident report, March-April 2026: after firmware 2.3.0 (4 Mar 2026), some Orbit watches "
+                              "became hot during smart charging. On 12 Mar Nimbus switched smart charging off remotely as "
+                              "a precaution. The root cause was a timing bug in the charging controller. No injuries were "
+                              "reported. Customers who returned an Orbit during the incident got a full refund even "
+                              "outside the 7-day window.",
+    "orbit-fw-2.3.1": "Orbit firmware 2.3.1 (10 Apr 2026) fixes the charging-controller timing bug behind the overheating, "
+                      "the app logout bug and workout sync, and switches smart charging back on. It installs "
+                      "automatically; users can also update from the app: Settings > Firmware.",
+    "support-sla": "Email replies within 48 hours. Safety complaints must reach the product-safety team within 4 hours.",
+    "echo-bar-manual": "Echo Bar is IPX5: splashes and rain, NOT submersion. Bluetooth range up to 10 m; walls reduce it.",
+}
+kb = InMemoryVectorStore.from_documents(
+    [Document(page_content=t, metadata={"doc_id": d}) for d, t in KB.items()],
+    OpenAIEmbeddings(model="text-embedding-3-small"))
+
+
+def search(query: str, k: int = 3) -> str:
+    return "\n".join(f"[{h.metadata['doc_id']}] {h.page_content}" for h in kb.similarity_search(query, k=k))
+
+
+print(len(KB), "KB articles indexed")
+<<<md>>>
+---
+# Part 1 — `Send`: fan out, gather back
+
+Some work is the same job done N times: grade each review, write each section, check each
+file. Doing it in a `for` loop inside one node is slow and hides the work. **`Send`** lets a
+conditional edge launch **one copy of a node per item**, all in the same step — so they run
+in parallel — and a reducer gathers what they return.
+<<<code>>>
+REVIEWS = [
+    "Orbit got so hot on the charger I took it off at 3am. Scary.",
+    "Battery easily lasts 6 days, love the AMOLED screen.",
+    "App keeps logging me out, lost two runs. Fix it!",
+    "After the April update it's been perfect. Charging is cool now.",
+    "Strap broke in a week. Not what I expect for 4k.",
+    "Heart-rate tracking matches my chest strap. Impressed.",
+]
+
+
+class Grade(BaseModel):
+    score: int = Field(ge=1, le=5)
+    topic: Literal["heat", "battery", "app", "build", "sensors", "other"]
+
+
+class Batch(TypedDict):
+    reviews: list[str]
+    grades: Annotated[list[dict], operator.add]      # each parallel copy APPENDS one grade
+
+
+def fan_out(state: Batch) -> list[Send]:
+    return [Send("grade_one", {"i": i, "text": t}) for i, t in enumerate(state["reviews"])]
+
+
+def grade_one(item: dict) -> dict:                  # gets the Send payload, not the whole state
+    g = llm.with_structured_output(Grade).invoke(f"Grade this smartwatch review.\n\n{item['text']}")
+    return {"grades": [{"i": item["i"], **g.model_dump()}]}
+
+
+b = StateGraph(Batch)
+b.add_node("grade_one", grade_one)
+b.add_conditional_edges(START, fan_out, ["grade_one"])
+b.add_edge("grade_one", END)
+grader = b.compile()
+draw(grader)
+
+t0 = time.time()
+out = grader.invoke({"reviews": REVIEWS, "grades": []})
+parallel_s = time.time() - t0
+
+t0 = time.time()
+for r in REVIEWS:
+    llm.with_structured_output(Grade).invoke(f"Grade this smartwatch review.\n\n{r}")
+sequential_s = time.time() - t0
+
+for g in sorted(out["grades"], key=lambda g: g["i"]):
+    print(f"{g['score']}/5  {g['topic']:<8} {REVIEWS[g['i']][:55]}")
+print(f"\nparallel with Send: {parallel_s:.1f}s    one after another: {sequential_s:.1f}s")
+<<<md>>>
+Three things to notice:
+
+- `fan_out` returns a **list of `Send(node, payload)`**. Each payload becomes that copy's input —
+  the node doesn't see the whole state, just its item.
+- The results come back **in whatever order they finish**. That's why each grade carries its
+  `i`, and why we sort before printing.
+- `grades` has a reducer. Without `operator.add`, six copies writing the same key in the same
+  step would be an error — LangGraph can't guess how to combine them.
+
+The number of copies is decided **at run time** by the data. That's the difference from
+Session 1, where every branch was drawn in advance.
+
+---
+# Part 2 — Subgraphs: a team as one node
+
+A **subgraph** is a compiled graph used inside another graph. Build a small, testable unit
+once — here, a section writer with its own fact-checker — and drop it into bigger graphs.
+
+This one takes a heading and a brief, researches the knowledge base, writes, and has a
+**separate** checker compare the text against the sources. Unsupported claims go back to the
+writer, at most twice.
+<<<code>>>
+class SectionState(TypedDict, total=False):
+    heading: str
+    brief: str
+    audience: str
+    sources: str
+    text: str
+    unsupported: list[str]
+    drafts: int
+
+
+class FactCheck(BaseModel):
+    unsupported: list[str] = Field(description="Claims in the text NOT supported by the sources. Empty if all supported.")
+
+
+MAX_SECTION_DRAFTS = 2
+
+
+def research(s: SectionState) -> dict:
+    return {"sources": search(f"{s['heading']}. {s['brief']}")}
+
+
+def write(s: SectionState) -> dict:
+    fix = ""
+    if s.get("unsupported"):
+        fix = "\nA fact-checker found claims the sources don't support. Remove or correct them: " + "; ".join(s["unsupported"])
+    text = llm.invoke(
+        f"Write one section of a Nimbus blog post for {s['audience']}, 70-110 words, plain and warm. "
+        f"Use ONLY facts from the sources; no numbers, dates or promises that aren't in them.{fix}\n\n"
+        f"Heading: {s['heading']}\nBrief: {s['brief']}\n\nSources:\n{s['sources']}").content
+    return {"text": text, "drafts": s.get("drafts", 0) + 1}
+
+
+def fact_check(s: SectionState) -> dict:
+    c = llm.with_structured_output(FactCheck).invoke(
+        "You are a strict fact-checker. List every claim in the TEXT that the SOURCES do not support. "
+        "General friendly phrasing is fine; facts, numbers, dates, causes and promises must be in the sources.\n\n"
+        f"SOURCES:\n{s['sources']}\n\nTEXT:\n{s['text']}")
+    return {"unsupported": c.unsupported}
+
+
+def after_check(s: SectionState) -> Literal["write", "__end__"]:
+    if s["unsupported"] and s["drafts"] < MAX_SECTION_DRAFTS:
+        return "write"
+    return END
+
+
+sb = StateGraph(SectionState)
+sb.add_node("research", research)
+sb.add_node("write", write)
+sb.add_node("fact_check", fact_check)
+sb.add_edge(START, "research")
+sb.add_edge("research", "write")
+sb.add_edge("write", "fact_check")
+sb.add_conditional_edges("fact_check", after_check)
+section_writer = sb.compile()
+draw(section_writer)
+<<<md>>>
+Test the unit on its own before using it anywhere — that's the point of a subgraph.
+<<<code>>>
+s = section_writer.invoke({"heading": "What is smart charging?",
+                           "brief": "Explain the feature and why it's good for the battery.",
+                           "audience": "Orbit owners"})
+print(f"drafts: {s['drafts']}   unsupported claims left: {s['unsupported']}\n")
+print(s["text"])
+<<<md>>>
+Our writer is told to use only the sources, so it usually passes on the first draft. **Why
+keep a checker at all?** Because a prompt is a request, not a guarantee. Here's what the same
+checker says about a writer that *wasn't* told — the kind of copy a marketing prompt produces:
+<<<code>>>
+hype = llm.invoke("Write an upbeat 90-word section of a Nimbus blog post for Orbit owners titled "
+                  "'How much better is the battery now?'. Make it exciting and specific.").content
+print(hype, "\n")
+verdict = fact_check({"sources": search("Orbit battery life, charging and firmware 2.3.1"), "text": hype})
+for claim in verdict["unsupported"]:
+    print("  ✗", claim)
+<<<md>>>
+Nothing in the knowledge base mentions a battery upgrade, a percentage or a charging speed —
+the model made them up because "specific" was asked for and no sources were given. The
+checker is cheap insurance: one extra call per section, and it's the step that stops a
+confident, invented number reaching customers.
+
+To use it inside another graph you have two options:
+
+- **Same keys:** `parent.add_node("section", section_writer)` — the subgraph reads and writes
+  the parent's state directly. Neat, but only when the schemas share keys.
+- **Different keys:** call it from a node and translate — what we'll do in the project, because
+  the blog's state and a section's state have nothing in common but the text.
+
+---
+# Part 3 — A supervisor and its specialists
+
+Sometimes you **don't** know the order of work in advance. A **supervisor** is a model whose
+only job is routing: after each specialist finishes, control comes back to the supervisor,
+which decides who goes next — or that the job is done.
+
+Three specialists, each a `create_agent` from last week with its **own** narrow tools:
+<<<code>>>
+TICKETS = {"orbit-heat": {"2026-W10": 18, "2026-W11": 64, "2026-W12": 71, "2026-W13": 29, "2026-W14": 17,
+                          "2026-W15": 12, "2026-W16": 3, "2026-W17": 1}}
+
+
+@tool
+def search_kb(query: str) -> str:
+    """Search Nimbus's internal knowledge base: policies, product docs, incident reports. Returns passages with [doc ids]."""
+    return search(query)
+
+
+@tool
+def ticket_stats(tag: str) -> str:
+    """Weekly support-ticket counts for a tag such as 'orbit-heat': counts per ISO week, the total and the peak week."""
+    weeks = TICKETS.get(tag)
+    if not weeks:
+        return f"No tickets tagged {tag!r}. Known tags: {list(TICKETS)}"
+    peak = max(weeks, key=weeks.get)
+    return json.dumps({"weekly": weeks, "total": sum(weeks.values()), "peak_week": peak, "peak": weeks[peak]})
+
+
+researcher = create_agent(llm, tools=[search_kb], system_prompt=(
+    "You are a researcher. Use search_kb to find the facts the task needs. Reply with short bullet facts, "
+    "each ending with its [doc id]. No opinions, nothing that isn't in a passage."))
+analyst = create_agent(llm, tools=[ticket_stats], system_prompt=(
+    "You are a data analyst. Use ticket_stats and report exact numbers from it only. Never estimate."))
+writer = create_agent(llm, tools=[], system_prompt=(
+    "You are a writer. Write what the task asks, using ONLY facts and numbers your teammates reported "
+    "in this conversation. If something is missing, say so instead of inventing it."))
+WORKERS = {"researcher": researcher, "analyst": analyst, "writer": writer}
+<<<code>>>
+class Route(BaseModel):
+    next: Literal["researcher", "analyst", "writer", "FINISH"]
+    task: str = Field(description="One sentence: exactly what the chosen worker should do")
+
+
+SUPERVISOR_PROMPT = (
+    "You lead a team. researcher: facts from the knowledge base. analyst: support-ticket numbers. "
+    "writer: writes the final text from the team's notes. Pick who works next and give them one clear task. "
+    "Give each worker only work they are equipped for. Once the writer has delivered the final text, choose FINISH.")
+MAX_HANDOFFS = 6
+
+
+class Team(MessagesState):
+    task: str
+    handoffs: int
+    trace: Annotated[list[str], operator.add]
+
+
+def supervisor(state: Team) -> Command[Literal["researcher", "analyst", "writer", "__end__"]]:
+    if state.get("handoffs", 0) >= MAX_HANDOFFS:                  # a budget, as always
+        return Command(goto=END, update={"trace": ["supervisor: out of budget"]})
+    r = llm.with_structured_output(Route).invoke([{"role": "system", "content": SUPERVISOR_PROMPT}] + state["messages"])
+    if r.next == "FINISH":
+        return Command(goto=END, update={"trace": ["supervisor → FINISH"]})
+    return Command(goto=r.next, update={"task": r.task, "handoffs": state.get("handoffs", 0) + 1,
+                                        "trace": [f"supervisor → {r.next}: {r.task}"]})
+
+
+def make_worker(name: str):
+    agent = WORKERS[name]
+
+    def work(state: Team) -> Command[Literal["supervisor"]]:
+        out = agent.invoke({"messages": state["messages"] + [
+            {"role": "user", "content": f"Your task from the team lead: {state['task']}"}]})
+        reply = out["messages"][-1].content
+        return Command(goto="supervisor", update={"messages": [AIMessage(reply, name=name)]})
+    return work
+
+
+b = StateGraph(Team)
+b.add_node("supervisor", supervisor)
+for name in WORKERS:
+    b.add_node(name, make_worker(name))
+b.add_edge(START, "supervisor")
+team = b.compile()
+draw(team)
+<<<md>>>
+The picture is a star: every worker returns to the supervisor. No edges between workers —
+the supervisor's `Command(goto=…)` is the only thing that decides the path.
+<<<code>>>
+ask = ("The CEO wants a five-line internal update on the Orbit overheating: what went wrong, "
+       "how many support tickets it caused and when they peaked, and whether it's fixed.")
+result = team.invoke({"messages": [{"role": "user", "content": ask}], "trace": []})
+
+for step in result["trace"]:
+    print(step)
+print("\n" + result["messages"][-1].content)
+<<<md>>>
+Read the trace. The supervisor sent the knowledge question to the researcher and the numbers
+question to the analyst — each has only the tools for its job — then handed their notes to the
+writer. You didn't draw that order; the model chose it from the request.
+
+**Supervisor vs Week 11's handoffs.** With handoffs, the active agent passes control to the
+next one directly (a relay). With a supervisor, control always comes back to the centre (a
+hub). The hub costs an extra model call per step, but one place sees everything and one place
+enforces the budget.
+
+**Try it:** ask something that needs only the analyst ("which week had the most orbit-heat
+tickets?") and watch the path shrink.
+
+---
+# Part 4 — Project: the Nimbus blog team
+
+A blog post about the Orbit fix. This job's steps **are** known — plan, write, edit, sign
+off — so it's a **workflow**, not a supervisor. Inside it, the parts that vary use today's
+tools: `Send` for as many sections as the outline has, and the section-writer subgraph for
+each one.
+
+```
+plan_outline → review_outline ⏸ → [write_section × N, in parallel] → assemble → edit → sign_off ⏸ → publish
+                                                                              ↑__________|  (changes requested)
+```
+<<<code>>>
+class SectionPlan(BaseModel):
+    heading: str
+    brief: str = Field(description="One sentence: what this section must cover")
+
+
+class Outline(BaseModel):
+    title: str
+    sections: list[SectionPlan] = Field(min_length=3, max_length=5)
+
+
+class Blog(TypedDict, total=False):
+    topic: str
+    audience: str
+    outline: dict
+    sections: Annotated[list[dict], operator.add]    # filled in parallel
+    draft: str
+    feedback: str
+    revisions: int
+    status: str
+    log: Annotated[list[str], operator.add]
+
+
+MAX_REVISIONS = 2
+<<<code>>>
+def plan_outline(b: Blog) -> dict:
+    o = llm.with_structured_output(Outline).invoke(
+        f"Plan a short Nimbus blog post for {b['audience']} on: {b['topic']}. 3-4 sections. "
+        f"Only plan sections the knowledge base can support.\n\nWhat the knowledge base has:\n"
+        + search(b["topic"], k=5))
+    return {"outline": o.model_dump(), "log": ["plan_outline"]}
+
+
+def review_outline(b: Blog) -> dict:
+    d = interrupt({"step": "approve the outline", "outline": b["outline"]})
+    if d["action"] == "edit":
+        return {"outline": d["outline"], "log": ["outline edited by human"]}
+    return {"log": ["outline approved by human"]}
+
+
+def assign_sections(b: Blog) -> list[Send]:
+    return [Send("write_section", {"i": i, "audience": b["audience"], **sec})
+            for i, sec in enumerate(b["outline"]["sections"])]
+
+
+def write_section(job: dict) -> dict:
+    s = section_writer.invoke({"heading": job["heading"], "brief": job["brief"], "audience": job["audience"]})
+    sources = sorted(set(line.split("]")[0][1:] for line in s["sources"].splitlines()))
+    return {"sections": [{"i": job["i"], "heading": job["heading"], "text": s["text"], "drafts": s["drafts"],
+                          "unsupported": s["unsupported"], "sources": sources}],
+            "log": [f"write_section {job['i'] + 1}: {s['drafts']} draft(s), "
+                    f"{len(s['unsupported'])} unsupported claim(s) left"]}
+
+
+def assemble(b: Blog) -> dict:
+    parts = [f"# {b['outline']['title']}"]
+    for s in sorted(b["sections"], key=lambda s: s["i"]):
+        parts.append(f"## {s['heading']}\n\n{s['text']}")
+    return {"draft": "\n\n".join(parts), "log": ["assemble"]}
+
+
+def edit(b: Blog) -> dict:
+    notes = f"\nThe human reviewer asked for these changes - make them: {b['feedback']}" if b.get("feedback") else ""
+    text = llm.invoke(
+        "You are the editor. Smooth the transitions and make the tone consistent. Keep the markdown headings. "
+        "Do NOT add facts, numbers or promises that aren't already in the draft; you may remove things."
+        f"{notes}\n\nDRAFT:\n{b['draft']}").content
+    return {"draft": text, "revisions": b.get("revisions", 0) + (1 if b.get("feedback") else 0),
+            "feedback": "", "log": ["edit" + (" (with human notes)" if notes else "")]}
+
+
+def sign_off(b: Blog) -> dict:
+    d = interrupt({"step": "sign off to publish", "draft": b["draft"]})
+    if d["action"] == "approve":
+        return {"status": "approved", "log": ["signed off by human"]}
+    return {"feedback": d["notes"], "log": ["changes requested by human"]}
+
+
+def after_sign_off(b: Blog) -> Literal["publish", "edit", "__end__"]:
+    if b.get("status") == "approved":
+        return "publish"
+    if b.get("revisions", 0) < MAX_REVISIONS:
+        return "edit"
+    return END                                     # too many rounds: a person takes over
+
+
+def publish(b: Blog) -> dict:                      # the only side effect, in its own node, after every pause
+    out = Path("blog")
+    out.mkdir(exist_ok=True)
+    path = out / "orbit-firmware-2-3-1.md"
+    path.write_text(b["draft"])
+    return {"status": f"published to {path}", "log": ["publish"]}
+
+
+g = StateGraph(Blog)
+for name, fn in [("plan_outline", plan_outline), ("review_outline", review_outline),
+                 ("write_section", write_section), ("assemble", assemble), ("edit", edit),
+                 ("sign_off", sign_off), ("publish", publish)]:
+    g.add_node(name, fn)
+g.add_edge(START, "plan_outline")
+g.add_edge("plan_outline", "review_outline")
+g.add_conditional_edges("review_outline", assign_sections, ["write_section"])
+g.add_edge("write_section", "assemble")            # assemble waits for ALL the parallel copies
+g.add_edge("assemble", "edit")
+g.add_edge("edit", "sign_off")
+g.add_conditional_edges("sign_off", after_sign_off)
+g.add_edge("publish", END)
+blog_team = g.compile(checkpointer=InMemorySaver())
+draw(blog_team)
+<<<md>>>
+`write_section → assemble` is a normal edge, but `assemble` runs **once**, after **every**
+parallel copy has finished. LangGraph runs in steps: all the `Send` copies are one step, and
+the next step starts when they're all done.
+
+## Run it
+<<<code>>>
+JOB = {"configurable": {"thread_id": f"blog-{int(time.time())}"}}
+
+
+def go(inp):
+    for update in blog_team.stream(inp, JOB, stream_mode="updates"):
+        for node, change in update.items():
+            if node == "__interrupt__":
+                payload = change[0].value
+                print(f"\n⏸  PAUSED: {payload['step']}")
+                return payload
+            for line in (change or {}).get("log", []):
+                print("  ·", line)
+    print("\n✅", blog_team.get_state(JOB).values.get("status"))
+
+
+pause = go({"topic": "Orbit firmware 2.3.1: the overheating fix, what happened and how to update",
+            "audience": "Orbit owners", "log": []})
+print(json.dumps(pause["outline"], indent=2))
+<<<md>>>
+**You're the editor-in-chief.** You can approve the outline, or edit it — reorder, drop or
+add sections. Here we approve it with one edit: we add a closing section with practical steps,
+because customers will want to know what to *do*.
+<<<code>>>
+outline = pause["outline"]
+outline["sections"].append({"heading": "What you need to do",
+                            "brief": "How to check the watch has firmware 2.3.1 and update it from the app if not."})
+pause = go(Command(resume={"action": "edit", "outline": outline}))
+<<<md>>>
+Look at the `write_section` lines: one per section, arriving as a burst and not necessarily
+in order — they ran in parallel and each reported when it finished. Each one went through its
+own research → write → fact-check loop.
+
+Now the draft is waiting for sign-off. Read it.
+<<<code>>>
+display(Markdown(pause["draft"]))
+<<<code>>>
+state = blog_team.get_state(JOB).values
+for s in sorted(state["sections"], key=lambda s: s["i"]):
+    print(f"section {s['i'] + 1}: {s['drafts']} draft(s), sources {s['sources']}, unsupported left: {s['unsupported']}")
+<<<md>>>
+The fact-check report is how you decide how carefully to read. A section that needed a
+second draft is one where the writer reached beyond its sources the first time — worth a
+closer look. A section with claims still flagged after its last draft must not go out as-is.
+
+**Read the draft for repetition, too.** Parallel writers can't see each other. In the run
+saved here, three different sections each explained how to update the watch. That's the price
+of parallelism. Fix it upstream (the planner writes briefs that don't overlap) or downstream
+(tell the editor to cut repeats) — exercise 6.
+
+**Request a change**, the way an editor would:
+<<<code>>>
+pause = go(Command(resume={"action": "revise",
+                           "notes": "Open with the apology and the fact that it's fixed, before the details. "
+                                    "Keep the whole post under 400 words."}))
+display(Markdown(pause["draft"]))
+<<<code>>>
+pause = go(Command(resume={"action": "approve"}))
+print(Path("blog/orbit-firmware-2-3-1.md").read_text()[:400], "...")
+<<<md>>>
+## The whole journey
+<<<code>>>
+final = blog_team.get_state(JOB).values
+print(" → ".join(final["log"]))
+print("\nwords:", len(final["draft"].split()), "  status:", final["status"])
+<<<md>>>
+## Trust, but verify
+
+The human approved an outline with a section they added themselves. Is it still in what was
+published?
+<<<code>>>
+approved = [s["heading"] for s in final["outline"]["sections"]]
+published = [line[3:].strip() for line in final["draft"].splitlines() if line.startswith("## ")]
+for h in approved:
+    kept = any(h.lower() == p.lower() for p in published)
+    print("✓ kept     " if kept else "✗ MISSING  ", h)
+<<<md>>>
+In the run saved here, the editor — asked to keep the post under 400 words, and allowed by
+its prompt to "remove things" — **silently deleted the section the human added** at the
+outline stage. The sign-off above approved it anyway, because in this notebook the approval
+is a scripted cell, not a person reading carefully. (Your run may keep it. Check.)
+
+Two lessons:
+
+- **Don't give a step more power than it needs.** "You may remove things" let the editor
+  undo a human decision. Tighten the prompt: keep every section; shorten inside them.
+- **Check human decisions in code.** "Every approved heading is still there" is a
+  deterministic rule. It belongs in a node before `sign_off`, not in the hope that the
+  reviewer notices (exercise 7).
+<<<md>>>
+---
+# What you take forward
+
+- **`Send`** fans a step out into as many parallel copies as the data needs; a **reducer**
+  gathers them, and the next node waits for all of them.
+- A **subgraph** is a tested unit you reuse: here, research → write → fact-check, used once
+  per section.
+- A **supervisor** routes between specialists when the order isn't known. Every worker returns
+  to it; it enforces the budget.
+- **Workflow or supervisor?** Draw the steps when you know them. Reach for a supervisor only
+  where the path genuinely depends on the request.
+- Humans go where their judgement is cheapest and matters most: **the outline** and **the
+  final sign-off**. Side effects go last, in their own node.
+
+**Where this goes next.** The same graph works when a node's tools click and type instead of
+calling APIs — that's a **computer-use agent**: screenshot in, mouse and keyboard actions out,
+the same loop, the same need for budgets and human sign-off before anything irreversible.
+
+---
+## Exercises
+
+**1. A bigger fan-out.** Grade all 36 reviews from Week 12's notebook with the Part 1 grader.
+How does the time scale compared with a loop? (Watch your rate limits.)
+
+**2. Break the fact-checker.** In `write`, remove "Use ONLY facts from the sources". How often
+does `fact_check` now send sections back? Does the second draft fix them?
+
+**3. Supervisor with a fourth specialist.** Add a `translator` worker (no tools) and ask for the
+CEO update in Hindi. Does the supervisor route to it at the right moment?
+
+**4. Make the blog team a supervisor.** Replace the workflow with a supervisor over
+planner / section-writer / editor. What do you gain? What do you lose — and where does the
+human sign-off go?
+
+**5. Parallel reviewers.** After `assemble`, fan out to three reviewers in parallel (accuracy,
+tone, length) with `Send`, and feed their notes to `edit`.
+
+**6. No repeats.** Change `plan_outline` so each brief says what the section must *not* cover
+(because another section does). Does the repetition go away? Compare with just telling the
+editor "remove anything said twice".
+
+**7. Guard the human's decisions.** Add a `check_outline_kept` node between `edit` and
+`sign_off` that sends the draft back to `edit` (with a note naming the missing sections) if any
+approved heading is gone. Then loosen the editor prompt again and watch the guard catch it.

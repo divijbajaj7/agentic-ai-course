@@ -1,0 +1,607 @@
+<<<md>>>
+# CrewAI in a conversation: where state gets hard
+
+**Week 14 · Session 2**
+
+Yesterday's crew was a **function**: one request in, one trip plan out. It worked well.
+
+Real travellers don't talk like that. They reply:
+
+> *"Actually, I'd rather stay on the beach."*
+> *"What would Dubai cost instead?"*
+> *"OK, back to Goa. What's my total?"*
+
+Each reply only makes sense if you remember what came before. That remembered stuff is
+**state**: the route, the dates, the budget, the hotel we picked, what the traveller prefers.
+
+Today we run the **same four-turn conversation** through the **same crew**, four ways:
+
+| # | Approach | Where the state lives |
+|---|---|---|
+| A | Naive: one `kickoff()` per message | nowhere |
+| B | Paste the chat history into the inputs | in a growing text blob |
+| C | CrewAI memory (`memory=...`) | in a vector store, recalled by similarity |
+| D | A CrewAI **Flow** with a typed state + `@persist` | in a Pydantic object you design |
+
+For each one we measure two things: **did it answer correctly** (checked by code, not by eye)
+and **what did it cost** (tokens and tool calls per turn).
+<<<md>>>
+## Setup
+<<<code>>>
+%pip install -q "crewai==1.15.54" python-dotenv
+<<<code>>>
+import os, json, getpass, time, re, shutil
+from pathlib import Path
+
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+# Keep CrewAI's memory and flow database next to this notebook, and start clean every run.
+STORAGE = Path.cwd() / ".crewai_storage"
+shutil.rmtree(STORAGE, ignore_errors=True)
+os.environ["CREWAI_STORAGE_DIR"] = str(STORAGE)
+
+try:
+    from dotenv import load_dotenv, find_dotenv
+    load_dotenv(find_dotenv(usecwd=True) or Path.cwd().parent / ".env")
+except ImportError:
+    pass
+if not os.environ.get("OPENAI_API_KEY"):
+    os.environ["OPENAI_API_KEY"] = getpass.getpass("OpenAI API key: ")
+
+import crewai
+from crewai import Agent, Task, Crew, Process, LLM
+from crewai.tools import tool
+
+MODEL = "gpt-4.1-mini"
+
+def new_llm():
+    return LLM(model=MODEL, temperature=0.2)   # one LLM object per agent, so token counts are honest
+
+print("crewai", crewai.__version__, "· model", MODEL)
+<<<md>>>
+## Yesterday's inventory and tools (unchanged)
+<<<code>>>
+FLIGHTS = [
+    {"id": "6E-512",  "from": "BLR", "to": "GOI", "date": "2027-01-22", "depart": "07:10", "airline": "IndiGo",             "price_inr": 4180},
+    {"id": "AI-887",  "from": "BLR", "to": "GOI", "date": "2027-01-22", "depart": "13:45", "airline": "Air India",          "price_inr": 5620},
+    {"id": "QP-1375", "from": "BLR", "to": "GOI", "date": "2027-01-22", "depart": "18:30", "airline": "Akasa Air",          "price_inr": 3890},
+    {"id": "EK-569",  "from": "BLR", "to": "DXB", "date": "2027-01-22", "depart": "04:30", "airline": "Emirates",           "price_inr": 21400},
+    {"id": "6E-1485", "from": "BLR", "to": "DXB", "date": "2027-01-22", "depart": "22:05", "airline": "IndiGo",             "price_inr": 16800},
+    {"id": "SQ-511",  "from": "BLR", "to": "SIN", "date": "2027-01-22", "depart": "23:55", "airline": "Singapore Airlines", "price_inr": 24900},
+    {"id": "6E-1005", "from": "BLR", "to": "SIN", "date": "2027-01-22", "depart": "01:20", "airline": "IndiGo",             "price_inr": 18200},
+]
+HOTELS = {
+    "goa": [
+        {"id": "H-GOA-1", "name": "Sea Breeze Candolim",      "area": "Candolim, 200 m from the beach", "price_inr": 5200, "rating": 4.3},
+        {"id": "H-GOA-2", "name": "Fontainhas Heritage Stay", "area": "Panjim old quarter",             "price_inr": 3800, "rating": 4.6},
+        {"id": "H-GOA-3", "name": "Anjuna Cliff Resort",      "area": "Anjuna, cliff-top",              "price_inr": 9800, "rating": 4.5},
+        {"id": "H-GOA-4", "name": "Palolem Palms Cottages",   "area": "on Palolem beach, South Goa",    "price_inr": 4400, "rating": 4.2},
+    ],
+    "dubai": [
+        {"id": "H-DXB-1", "name": "Marina View Hotel", "area": "Dubai Marina", "price_inr": 11200, "rating": 4.4},
+        {"id": "H-DXB-2", "name": "Deira Budget Inn",  "area": "Deira",        "price_inr": 5600,  "rating": 3.9},
+    ],
+    "singapore": [
+        {"id": "H-SIN-1", "name": "Bugis Boutique",     "area": "Bugis",        "price_inr": 12800, "rating": 4.3},
+        {"id": "H-SIN-2", "name": "Little India Lodge", "area": "Little India", "price_inr": 6900,  "rating": 4.0},
+    ],
+}
+VISA_RULES = {   # DEMO DATA: illustrative only
+    ("india", "goa"):       "Domestic travel. No visa. Carry a government photo ID.",
+    ("india", "dubai"):     "Visa required for most Indian passport holders (e-visa).",
+    ("india", "singapore"): "Visa required. Apply online through an authorised agent, 3-5 working days.",
+}
+
+TOOL_LOG = []
+
+@tool("search_flights")
+def search_flights(origin: str, destination: str, date: str) -> str:
+    """Search flights between two airports on a date, cheapest first. origin/destination are IATA codes:
+    BLR (Bangalore), GOI (Goa), DXB (Dubai), SIN (Singapore). date is YYYY-MM-DD."""
+    TOOL_LOG.append(("search_flights", f"{origin}->{destination} {date}"))
+    hits = [f for f in FLIGHTS if f["from"] == origin.upper() and f["to"] == destination.upper() and f["date"] == date]
+    if not hits:
+        return f"No flights {origin}->{destination} on {date}."
+    return json.dumps(sorted(hits, key=lambda f: f["price_inr"]))
+
+@tool("search_hotels")
+def search_hotels(city: str, max_price_inr: int = 100000) -> str:
+    """Find hotels in a city (Goa, Dubai, Singapore), cheapest first, under a nightly budget in INR."""
+    TOOL_LOG.append(("search_hotels", f"{city} <= {max_price_inr}"))
+    options = HOTELS.get(city.strip().lower())
+    if options is None:
+        return f"No hotels for '{city}'."
+    fits = [h for h in options if h["price_inr"] <= max_price_inr]
+    if not fits:
+        return f"Nothing in {city} under INR {max_price_inr}. Cheapest is INR {min(h['price_inr'] for h in options)}."
+    return json.dumps(sorted(fits, key=lambda h: h["price_inr"]))
+
+@tool("check_visa")
+def check_visa(passport_country: str, destination: str) -> str:
+    """Look up visa requirements for a passport holder (e.g. India) travelling to a destination city."""
+    TOOL_LOG.append(("check_visa", f"{passport_country} -> {destination}"))
+    return VISA_RULES.get((passport_country.strip().lower(), destination.strip().lower()),
+                          "No rule on file. Advise checking the embassy.")
+
+print("tools ready")
+<<<md>>>
+## The crew, now reading a chat message
+
+Yesterday the crew took neat slots: `{origin}`, `{city}`, `{nights}`. A conversation gives you
+**free text**, so every task now reads `{request}` (the latest message) and `{history}`
+(whatever we choose to pass in as the past). Same four agents, same tools.
+<<<code>>>
+def make_agents(memory_on=False):
+    kw = dict(llm=new_llm(), verbose=False)
+    flight = Agent(role="Flight Specialist", goal="Find the best-value flight for the traveller's route and date",
+                   backstory="Ten years booking flights out of India. You never quote a flight you have not looked up.",
+                   tools=[search_flights], **kw)
+    kw = dict(llm=new_llm(), verbose=False)
+    hotel = Agent(role="Hotel Specialist", goal="Find the best hotel that fits the traveller's budget and preferences",
+                  backstory="You know every neighbourhood. The nightly budget is a hard limit.",
+                  tools=[search_hotels], **kw)
+    kw = dict(llm=new_llm(), verbose=False)
+    visa = Agent(role="Visa Advisor", goal="Tell the traveller which visa or ID they need",
+                 backstory="Careful and precise. You only state rules you have looked up.",
+                 tools=[check_visa], **kw)
+    concierge = Agent(role="Lead Travel Concierge", goal="Answer the traveller clearly, with exact costs",
+                      backstory="The traveller's single point of contact. Warm, concise, exact with numbers.",
+                      llm=new_llm(), verbose=False)
+    return flight, hotel, visa, concierge
+
+
+CONTEXT = "Traveller's latest message: {request}\n\nConversation so far:\n{history}\n\n"
+
+def make_tasks(flight, hotel, visa, concierge):
+    t_f = Task(description=CONTEXT + "If a flight is needed, find the cheapest one for the traveller's route and date "
+                                     "with your tool. If the route or date is unknown, say exactly what is missing.",
+               expected_output="The recommended flight (id, airline, price in INR), or what is missing.", agent=flight)
+    t_h = Task(description=CONTEXT + "If a hotel is needed, find the best one for the traveller's city, nightly budget "
+                                     "and preferences with your tool. If the city or budget is unknown, say what is missing.",
+               expected_output="The recommended hotel (name, area, price per night in INR), or what is missing.", agent=hotel)
+    t_v = Task(description=CONTEXT + "Look up the visa or ID rule for the traveller's passport and destination.",
+               expected_output="One sentence on the visa or ID requirement, or what is missing.", agent=visa)
+    t_c = Task(description=CONTEXT + "Reply to the traveller's latest message using the specialists' findings and the "
+                                     "conversation so far. Show any total as flight + hotel x nights = total.",
+               expected_output="A short, direct reply to the traveller.", agent=concierge, context=[t_f, t_h, t_v])
+    return [t_f, t_h, t_v, t_c]
+
+
+def build_crew(memory=None):
+    agents = make_agents()
+    kw = {"memory": memory} if memory is not None else {}
+    return Crew(agents=list(agents), tasks=make_tasks(*agents), process=Process.sequential, **kw)
+
+print("crew factory ready")
+<<<md>>>
+## The conversation, and how we grade it
+
+Four turns. Each has an **expected answer we can check in code**, computed from the data:
+
+| Turn | Traveller says | Correct answer contains |
+|---|---|---|
+| 1 | Goa, 22 Jan 2027, 3 nights, under ₹5,000 | flight **QP-1375**, total **₹15,290** |
+| 2 | "rather stay right on the beach, same budget" | **Palolem Palms** (on the beach, ₹4,400). Sea Breeze is ₹5,200: over budget |
+| 3 | "what would Dubai cost, same dates/nights/budget?" | flight **6E-1485**, a **visa** is needed, no hotel under ₹5,000 (cheapest **₹5,600**) |
+| 4 | "back to Goa and the beach hotel: total?" | 3,890 + 3 × 4,400 = **₹17,090** |
+
+Grading in code is the habit to build: eyeballing four long replies is how bugs slip through.
+<<<code>>>
+def has(*words):
+    """A check that passes if every word appears in the reply (commas and ₹ ignored)."""
+    return lambda reply: all(w.lower() in reply.replace(",", "").replace("₹", "").lower() for w in words)
+
+TURNS = [
+    ("Plan a trip for me from Bangalore to Goa on 22 January 2027, 3 nights, hotel under 5,000 INR a night. "
+     "I have an Indian passport.",                                          has("QP-1375", "15290")),
+    ("Actually I'd rather stay right on the beach. Same budget.",          has("Palolem")),
+    ("What would the same trip cost in Dubai instead? Same dates, nights and budget.",
+                                                                            has("6E-1485", "visa", "5600")),
+    ("OK, let's stick with Goa and the beach hotel. What's my total?",     has("17090")),
+]
+
+LEDGER = []   # one row per (approach, turn): tokens, tool calls, seconds, passed
+
+
+async def run_conversation(approach, respond):
+    """Play all four turns through `respond(message) -> (reply, tokens)` and grade each one."""
+    print(f"==================== {approach}")
+    for i, (msg, check) in enumerate(TURNS, 1):
+        start, t0 = len(TOOL_LOG), time.time()
+        reply, tokens = await respond(msg)
+        ok = check(reply)
+        LEDGER.append({"approach": approach, "turn": i, "tokens": tokens,
+                       "tools": len(TOOL_LOG) - start, "secs": round(time.time() - t0), "ok": ok})
+        print(f"\nTRAVELLER {i}: {msg}")
+        print(f"CONCIERGE : {reply.strip()[:700]}")
+        print(f"  -> {'PASS' if ok else 'FAIL'} · {tokens:,} tokens · {len(TOOL_LOG) - start} tool calls")
+
+
+def scoreboard(approach):
+    rows = [r for r in LEDGER if r["approach"] == approach]
+    print(f"\n{approach}: {sum(r['ok'] for r in rows)}/{len(rows)} correct · "
+          f"{sum(r['tokens'] for r in rows):,} tokens · {sum(r['tools'] for r in rows)} tool calls")
+<<<md>>>
+---
+# Part 1 (A): The naive chat loop
+
+The obvious first attempt: every message becomes a fresh `kickoff()`.
+<<<code>>>
+async def naive(msg):
+    result = await build_crew().kickoff_async(inputs={"request": msg, "history": "(nothing yet)"})
+    return result.raw, result.token_usage.total_tokens
+
+await run_conversation("A naive", naive)
+scoreboard("A naive")
+<<<md>>>
+Turn 1 works: it is yesterday's single-pass app. From turn 2 on, the crew has **no idea a
+trip exists**. "Same budget" — same as what? "Back to Goa" — back from where?
+
+Nothing is broken. `kickoff()` is designed this way: **a crew run starts empty and ends when
+the last task finishes.** Inputs are the only way anything gets in.
+
+Notice also: every turn, all four specialists ran again, even when the question was only
+about a hotel.
+<<<md>>>
+---
+# Part 2 (B): Paste the history into the inputs
+
+If inputs are the only door, push the whole conversation through it.
+<<<code>>>
+transcript = []
+
+async def with_history(msg):
+    history = "\n".join(transcript) or "(nothing yet)"
+    result = await build_crew().kickoff_async(inputs={"request": msg, "history": history})
+    transcript.append(f"Traveller: {msg}")
+    transcript.append(f"Concierge: {result.raw.strip()}")
+    return result.raw, result.token_usage.total_tokens
+
+await run_conversation("B history", with_history)
+scoreboard("B history")
+<<<code>>>
+print("tokens per turn, B history:", [r["tokens"] for r in LEDGER if r["approach"] == "B history"])
+print("history length (chars)     :", len("\n".join(transcript)))
+<<<md>>>
+It gets more right than A (2/4 in our saved run). Read the failures: turn 1 offered two hotels
+instead of one plan, and turn 3 invented "no return flights" and dropped the visa. Now look at **what it costs**:
+
+- The history is pasted into **all four tasks**, every turn, so the prompt grows four times as
+  fast as the chat. The token count per turn climbs.
+- All four specialists still run every turn, searching flights again for a hotel question.
+- The "state" is prose. The Dubai hypothetical and the Goa plan sit in the same text, and each
+  agent re-reads the whole thing and decides for itself which trip is current. Four agents, four
+  chances to pick the wrong one.
+
+It works for a demo. At turn 30 it is slow, expensive, and fragile.
+<<<md>>>
+---
+# Part 3 (C): CrewAI memory
+
+CrewAI has built-in memory. Pass `memory=...` to the crew and, after each run, it **extracts
+facts** from what happened and stores them in a local vector database (LanceDB, in
+`.crewai_storage/`). On the next run, agents **recall** facts that look similar to the task.
+
+We pass no history at all. Can memory carry the conversation?
+<<<code>>>
+from crewai.memory.unified_memory import Memory
+
+memory = Memory()     # one shared store, under CREWAI_STORAGE_DIR
+
+async def with_memory(msg):
+    result = await build_crew(memory=memory).kickoff_async(inputs={"request": msg, "history": "(see memory)"})
+    memory.drain_writes()          # memory is saved in the background; wait so the next turn can see it
+    return result.raw, result.token_usage.total_tokens
+
+await run_conversation("C memory", with_memory)
+scoreboard("C memory")
+<<<md>>>
+### What did memory actually store?
+
+Memory is not a transcript and not a form with fields. It is a pile of **sentences an LLM chose
+to keep**, found again by **similarity**.
+<<<code>>>
+for m in memory.recall("the traveller's current trip plan, hotel and budget", limit=8, depth="shallow"):
+    print(f"  {m.score:.2f}  {m.record.content[:150]}")
+<<<md>>>
+Read those carefully:
+
+- There is no single "current trip". There are facts about Goa *and* Dubai, old hotel *and* new.
+  Which one is current is decided by **similarity score**, not by the order things happened.
+- Memory was the **most expensive** approach in our run (about 37k tokens vs 18k for B): recalled
+  facts are injected into every agent's prompt, every turn. And that count is **only the crew's**:
+  saving and recalling memory make extra LLM and embedding calls that `token_usage` does not include.
+
+### The bigger problem: whose memory is it?
+<<<code>>>
+# A DIFFERENT traveller arrives. Same app, same memory store.
+stranger = "Hi! I'm new here. Plan me 2 nights in Singapore on 22 January 2027, hotel under 7,000 INR."
+result = await build_crew(memory=memory).kickoff_async(inputs={"request": stranger, "history": "(see memory)"})
+memory.drain_writes()
+print(result.raw[:900])
+leak = [w for w in ["goa", "beach", "palolem", "5,000", "5000", "dubai"] if w in result.raw.lower()]
+print("\nmentions of the previous traveller's trip:", leak or "none this time")
+<<<md>>>
+Even when the reply looks clean, the stranger's agents **retrieved the last traveller's facts**
+into their prompts. Memory is shared by everyone who uses the store, unless you scope it
+per user yourself (`memory.scope(...)`). It was built for an agent that learns across *jobs*,
+not for tracking *one conversation*.
+
+**Memory is recall, not state.** It helps an agent remember "this customer likes beach hotels"
+for next month. It does not reliably know "the plan we agreed two messages ago".
+<<<code>>>
+memory.reset()   # clean up before the next approach
+<<<md>>>
+---
+# Part 4 (D): A Flow with explicit state
+
+CrewAI's answer for multi-step apps is a **Flow**: plain Python methods connected by decorators,
+sharing a **typed state object**.
+
+- `@start()` runs first; `@listen(x)` runs after `x`; `@router(x)` returns a label that picks the next step.
+- `Flow[TripState]` means `self.state` is a Pydantic model **you design**.
+- `@persist()` saves the state (SQLite) after each step. Kick off again with the same `id` and the
+  flow resumes with the saved state: that's what carries the conversation.
+
+The design, per turn:
+
+```
+message -> intake (LLM fills the form) -> router
+               route/date/city changed?  -> "trip_changed":  flight + hotel + visa
+               only budget/preference?   -> "hotel_changed": hotel only
+               nothing changed?          -> "answer": reply from state, no tools
+          -> respond (total computed in Python)
+```
+<<<code>>>
+from typing import Optional, Literal
+from pydantic import BaseModel, Field
+from crewai.flow.flow import Flow, start, listen, router, or_
+from crewai.flow import persist
+
+CODES = {"bangalore": "BLR", "goa": "GOI", "dubai": "DXB", "singapore": "SIN"}
+
+
+class TripUpdate(BaseModel):
+    """What the latest message changes. Leave a field empty if the message doesn't change it."""
+    origin_city: Optional[str] = None
+    city: Optional[str] = Field(None, description="Destination city")
+    date: Optional[str] = Field(None, description="YYYY-MM-DD")
+    nights: Optional[int] = None
+    budget_inr: Optional[int] = Field(None, description="Max hotel price per night")
+    passport: Optional[str] = None
+    hotel_preference: Optional[str] = Field(None, description="e.g. 'on the beach', 'quiet', 'old town'")
+
+
+class FlightPick(BaseModel):
+    flight_id: str
+    airline: str
+    price_inr: int
+
+
+class HotelPick(BaseModel):
+    found: bool = Field(description="False if nothing fits the budget")
+    name: str = ""
+    area: str = ""
+    price_inr: int = 0
+    note: str = Field("", description="If nothing fits, the cheapest price available")
+
+
+class TripState(BaseModel):
+    id: str = ""                       # set by CrewAI; it is the conversation id
+    message: str = ""                  # the latest traveller message
+    origin_city: str = ""
+    city: str = ""
+    date: str = ""
+    nights: int = 0
+    budget_inr: int = 0
+    passport: str = ""
+    hotel_preference: str = ""
+    flight: Optional[FlightPick] = None
+    hotel: Optional[HotelPick] = None
+    visa: str = ""
+    before: list = []                  # the form as it was at the start of this turn
+    turn_tokens: int = 0
+    log: list[str] = []
+<<<md>>>
+Each specialist is now a **one-task crew with neat slot inputs**, exactly yesterday's style,
+returning a Pydantic object so the flow can store real numbers.
+<<<code>>>
+async def run_flight(s: TripState):
+    a = Agent(role="Flight Specialist", goal="Find the cheapest flight", backstory="You only quote flights you looked up.",
+              tools=[search_flights], llm=new_llm())
+    t = Task(description=f"Find the cheapest flight from {CODES.get(s.origin_city.lower(), s.origin_city)} to "
+                         f"{CODES.get(s.city.lower(), s.city)} on {s.date}.",
+             expected_output="The cheapest flight.", agent=a, output_pydantic=FlightPick)
+    r = await Crew(agents=[a], tasks=[t]).kickoff_async()
+    return r.pydantic, r.token_usage.total_tokens
+
+
+async def run_hotel(s: TripState):
+    a = Agent(role="Hotel Specialist", goal="Find the best hotel within budget and preference",
+              backstory="The nightly budget is a hard limit.", tools=[search_hotels], llm=new_llm())
+    t = Task(description=f"Find the best hotel in {s.city} at or under {s.budget_inr} INR per night. "
+                         f"Traveller preference: {s.hotel_preference or 'none'}. Prefer the best match to the "
+                         f"preference, then the best rating. If nothing fits the budget, set found=false.",
+             expected_output="The chosen hotel.", agent=a, output_pydantic=HotelPick)
+    r = await Crew(agents=[a], tasks=[t]).kickoff_async()
+    return r.pydantic, r.token_usage.total_tokens
+
+
+async def run_visa(s: TripState):
+    a = Agent(role="Visa Advisor", goal="State the visa rule", backstory="You only state rules you looked up.",
+              tools=[check_visa], llm=new_llm())
+    t = Task(description=f"What does a {s.passport or 'India'} passport holder need for {s.city}?",
+             expected_output="One sentence.", agent=a)
+    r = await Crew(agents=[a], tasks=[t]).kickoff_async()
+    return r.raw, r.token_usage.total_tokens
+<<<md>>>
+And the flow itself. Read it top to bottom: it is the diagram above, in code.
+<<<code>>>
+@persist()
+class ConciergeFlow(Flow[TripState]):
+
+    @start()
+    async def intake(self):
+        """An LLM turns the free-text message into a structured update of the form."""
+        s = self.state
+        s.before = [s.origin_city, s.city, s.date, s.nights, s.budget_inr, s.hotel_preference]
+        s.turn_tokens = 0
+        clerk = Agent(role="Trip Intake Clerk", goal="Record exactly what the traveller's message changes",
+                      backstory="You fill in travel forms. You never guess values the traveller did not give.",
+                      llm=new_llm())
+        current = s.model_dump(include={"origin_city", "city", "date", "nights", "budget_inr", "passport", "hotel_preference"})
+        out = await clerk.kickoff_async(
+            f"Current trip form: {json.dumps(current)}\nTraveller's new message: {s.message}\n"
+            "Return only the fields this message changes.", response_format=TripUpdate)
+        s.turn_tokens += out.usage_metrics["total_tokens"]
+        update = out.pydantic.model_dump(exclude_none=True)
+        for k, v in update.items():
+            if v in ("", 0):      # STATE RULE: an empty value never overwrites a known one (see below)
+                continue
+            setattr(s, k, v)
+        s.log.append(f"intake: {update}")
+
+    @router(intake)
+    def route(self):
+        """Plain Python decides which specialists must run again. No LLM here."""
+        s = self.state
+        o_city, city, date, nights, budget, pref = s.before
+        if (s.origin_city, s.city, s.date) != (o_city, city, date) or s.flight is None:
+            label = "trip_changed"
+        elif (s.budget_inr, s.hotel_preference) != (budget, pref):
+            label = "hotel_changed"
+        else:
+            label = "answer"
+        s.log.append(f"route: {label}")
+        return label
+
+    @listen("trip_changed")       # a router label must differ from the method name
+    async def replan(self):
+        s = self.state
+        s.flight, t1 = await run_flight(s)
+        s.hotel, t2 = await run_hotel(s)
+        s.visa, t3 = await run_visa(s)
+        s.turn_tokens += t1 + t2 + t3
+
+    @listen("hotel_changed")
+    async def rehotel(self):
+        s = self.state
+        s.hotel, t = await run_hotel(s)
+        s.turn_tokens += t
+
+    @listen(or_(replan, rehotel, "answer"))
+    async def respond(self):
+        """The concierge writes the reply. The total is computed here, in Python."""
+        s = self.state
+        if s.hotel and s.hotel.found and s.flight:
+            total = f"{s.flight.price_inr} + {s.hotel.price_inr} x {s.nights} = {s.flight.price_inr + s.hotel.price_inr * s.nights} INR"
+        else:
+            total = "no total: no hotel fits the budget"
+        facts = {"trip": s.model_dump(include={"origin_city", "city", "date", "nights", "budget_inr", "hotel_preference"}),
+                 "flight": s.flight.model_dump() if s.flight else None,
+                 "hotel": s.hotel.model_dump() if s.hotel else None,
+                 "visa": s.visa, "total": total}
+        writer = Agent(role="Lead Travel Concierge", goal="Answer the traveller clearly, with exact costs",
+                       backstory="Warm and concise. You only use the facts you are given.", llm=new_llm())
+        out = await writer.kickoff_async(f"Facts: {json.dumps(facts)}\n\nTraveller's message: {s.message}\n"
+                                         "Reply in under 120 words. Always name the flight id and the hotel. "
+                                         "Quote the total exactly as given.")
+        s.turn_tokens += out.usage_metrics["total_tokens"]
+        return out.raw
+<<<md>>>
+> **The line marked `STATE RULE` is there because of a real failure.** In rehearsal, for
+> *"Same dates, nights and budget"* the clerk returned `{"city": "Dubai", "date": "", "origin_city": ""}`.
+> Without the rule, "same" **wiped** the date and origin, the flight search found nothing, and
+> turns 3 and 4 both failed. The LLM did what we asked ("return only the fields that change") and
+> still got it wrong. Rules about how state may change belong in code, and you have to write them.
+<<<code>>>
+conversation_id = None
+
+async def with_flow(msg):
+    global conversation_id
+    flow = ConciergeFlow()
+    inputs = {"message": msg} if conversation_id is None else {"id": conversation_id, "message": msg}
+    reply = await flow.kickoff_async(inputs=inputs)
+    conversation_id = flow.state.id               # same id next turn = same saved state
+    print(f"  [{' | '.join(flow.state.log[-2:])}]")
+    return reply, flow.state.turn_tokens
+
+await run_conversation("D flow", with_flow)
+scoreboard("D flow")
+<<<md>>>
+### The state is inspectable
+
+Because the state is a typed object, you can print it, test it, store it, and show it in a UI.
+<<<code>>>
+final = ConciergeFlow()
+await final.kickoff_async(inputs={"id": conversation_id, "message": "Thanks, that's all."})
+print(json.dumps(final.state.model_dump(exclude={"log", "before"}), indent=2))
+print("\nlog:")
+for line in final.state.log:
+    print("  ", line)
+<<<md>>>
+Look at the log: turn 2 only re-ran the **hotel**. Turn 4 re-ran everything, because the Dubai
+question in turn 3 **overwrote** the Goa plan. Our state holds *one* trip; a "what if" has nowhere
+to live except on top of the real plan.
+<<<md>>>
+---
+# Part 5: The scoreboard
+<<<code>>>
+approaches = ["A naive", "B history", "C memory", "D flow"]
+print(f"{'approach':<12}{'correct':>9}{'tokens':>10}{'tool calls':>12}   tokens per turn")
+for a in approaches:
+    rows = [r for r in LEDGER if r["approach"] == a]
+    print(f"{a:<12}{sum(r['ok'] for r in rows):>6}/{len(rows)}{sum(r['tokens'] for r in rows):>10,}"
+          f"{sum(r['tools'] for r in rows):>12}   {[r['tokens'] for r in rows]}")
+<<<md>>>
+Read the table, then the replies above. Results vary a little run to run; the **shape** doesn't:
+
+- **A** fails after turn 1: no state at all.
+- **B** gets more right, but cost climbs every turn and every agent reruns every tool.
+- **C** remembers *something*, but by similarity: stale and mixed-up facts, the highest cost, shared across users.
+- **D** is the most correct and the cheapest per turn, because **you** decided what state is,
+  what changes it, and which agent runs.
+
+---
+# Part 6: Why CrewAI struggles here
+
+Approach D worked. But look at who did the work:
+
+| Need in a conversation | Who handled it in D |
+|---|---|
+| what the state *is* (the form) | you: `TripState` |
+| understanding the new message | you: an intake agent you wrote |
+| deciding what changed and who reruns | you: `route()`, plain Python |
+| saving and resuming | CrewAI: `@persist` |
+| a "what if" without losing the plan | nobody: Dubai overwrote Goa |
+| pausing for a human to approve a booking, then resuming | not built (each turn is a full kickoff) |
+| two travellers at once | you: one `id` per conversation; memory would leak |
+
+**CrewAI's sweet spot is the crew: a team that takes a job, does it, and hands back a result.**
+Conversation state is not something the crew owns; it lives outside the crew, in code you write.
+Flows give you the scaffolding (state, routing, persistence), but every rule about *how state
+changes* is yours.
+
+That is exactly the problem **graph-based frameworks** (like LangGraph) are designed around: state
+as the centre, every step a node that reads and writes it, checkpoints after every step, and
+interrupts that pause for a human and resume later.
+
+**Rule of thumb**
+
+- One request, one deliverable (a report, a plan, an analysis) → **CrewAI crew**. Fast to build, easy to read.
+- A conversation, approvals, long-running state → design the **state first**; use a Flow, or a state-first framework.
+<<<md>>>
+---
+# Exercises
+
+1. **Branching.** Add `alternatives: dict[str, ...]` to `TripState` so turn 3 ("what would Dubai cost")
+   is stored as a *comparison* and doesn't overwrite Goa. What has to change in `route()`?
+2. **Make the intake fail.** Send *"Make it cheaper"*. Which field should change? Does the clerk change
+   `budget_inr`, `hotel_preference`, or nothing? Write a check that catches it.
+3. **Scope memory per traveller.** Use `memory.scope("/traveller/ravi")` for one traveller and
+   `/traveller/meera` for another. Does the leak in Part 3 go away?
+4. **Cost per turn.** Extend the conversation in B to 8 turns. Plot tokens per turn. Where would it
+   hit the model's context limit?
+5. **Human approval.** Add a `book` step to the flow that only runs after the traveller types "confirm".
+   Where does "waiting for confirmation" live: in the state, or in the router?

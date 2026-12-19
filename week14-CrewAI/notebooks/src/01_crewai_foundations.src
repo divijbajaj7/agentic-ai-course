@@ -1,0 +1,513 @@
+<<<md>>>
+# CrewAI foundations: a travel concierge crew
+
+**Week 14 · Session 1**
+
+Today we answer two questions:
+
+1. **What is an AI agent**, and how is it different from just calling an LLM?
+2. **How does CrewAI** let several agents work together as a team?
+
+We build one project, step by step: a **travel concierge** for travellers flying from India.
+It has four specialists, the same way a real travel desk would:
+
+| Agent | Job | Tool it uses |
+|---|---|---|
+| Flight Specialist | find the best flight | `search_flights` |
+| Hotel Specialist | find a hotel inside the budget | `search_hotels` |
+| Visa Advisor | say what documents the traveller needs | `check_visa` |
+| Lead Concierge | combine everything into one plan | none: it reads the others' work |
+
+By the end you will have a **single-pass multi-agent app**: one request in, one trip plan out.
+Tomorrow we try to *have a conversation* with it, and see where it struggles.
+
+> **All travel data is simulated.** Flights, hotels and visa rules are small Python lists.
+> Results are reproducible, free, and nobody books a real seat during class.
+<<<md>>>
+## Setup
+
+Run this once. If you followed the README you already have everything.
+<<<code>>>
+%pip install -q "crewai==1.15.54" python-dotenv
+<<<code>>>
+import os, json, getpass, time
+from pathlib import Path
+
+# Turn off CrewAI's anonymous telemetry and the "view your traces?" prompt.
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+
+# Keys come from week14-CrewAI/.env if present; otherwise you are asked for one.
+try:
+    from dotenv import load_dotenv, find_dotenv
+    load_dotenv(find_dotenv(usecwd=True) or Path.cwd().parent / ".env")
+except ImportError:
+    pass
+if not os.environ.get("OPENAI_API_KEY"):
+    os.environ["OPENAI_API_KEY"] = getpass.getpass("OpenAI API key: ")
+
+import crewai
+from crewai import Agent, Task, Crew, Process, LLM
+from crewai.tools import tool
+
+# One model for the whole session: fast, cheap and good at calling tools.
+MODEL = "gpt-4.1-mini"
+
+def new_llm():
+    # A fresh LLM object per agent. CrewAI counts tokens per LLM object, so sharing one
+    # object across agents makes the crew's token_usage double-count.
+    return LLM(model=MODEL, temperature=0.2)
+
+llm = new_llm()
+print("crewai", crewai.__version__, "· model", MODEL)
+<<<md>>>
+---
+# Part 1: A standalone LLM
+
+Before any agent, let's ask a plain LLM a real travel question.
+An LLM is **text in, text out**. It has no tools, no live data and no memory.
+<<<code>>>
+question = ("What is the cheapest flight from Bangalore to Goa on 22 January 2027, "
+            "and which hotel in Goa under 5,000 INR a night should I book?")
+
+answer = llm.call(question)
+print(answer)
+<<<md>>>
+Look at what came back. Typically one of two things:
+
+- **It hedges:** "I can't access real-time data, check MakeMyTrip...". Honest, but useless.
+- **It invents:** a flight number, a price, a hotel name. Confident, and possibly wrong.
+
+Both happen for the same reason: the model only knows what it read during training.
+It cannot *look anything up* and it cannot *do* anything.
+
+| An LLM alone | An agent |
+|---|---|
+| answers from training data | **plans** what it needs to find out |
+| cannot check today's prices | calls **tools** to fetch real data |
+| forgets you after the reply | can keep **memory** |
+| one shot: question, answer | **loops**: think, act, observe, repeat |
+
+**Agent = LLM + Planning + Memory + Tools.** The rest of today builds that, in CrewAI.
+<<<md>>>
+---
+# Part 2: Our (pretend) travel inventory
+
+A small fixed dataset so everyone in the room gets the same results.
+**Demo data only:** the visa rules below are illustrative, not current policy.
+<<<code>>>
+FLIGHTS = [
+    {"id": "6E-512",  "from": "BLR", "to": "GOI", "date": "2027-01-22", "depart": "07:10", "arrive": "08:20", "airline": "IndiGo",             "price_inr": 4180},
+    {"id": "AI-887",  "from": "BLR", "to": "GOI", "date": "2027-01-22", "depart": "13:45", "arrive": "15:00", "airline": "Air India",          "price_inr": 5620},
+    {"id": "QP-1375", "from": "BLR", "to": "GOI", "date": "2027-01-22", "depart": "18:30", "arrive": "19:35", "airline": "Akasa Air",          "price_inr": 3890},
+    {"id": "6E-513",  "from": "GOI", "to": "BLR", "date": "2027-01-25", "depart": "09:00", "arrive": "10:10", "airline": "IndiGo",             "price_inr": 4350},
+    {"id": "QP-1376", "from": "GOI", "to": "BLR", "date": "2027-01-25", "depart": "20:10", "arrive": "21:15", "airline": "Akasa Air",          "price_inr": 3990},
+    {"id": "EK-569",  "from": "BLR", "to": "DXB", "date": "2027-01-22", "depart": "04:30", "arrive": "07:05", "airline": "Emirates",           "price_inr": 21400},
+    {"id": "6E-1485", "from": "BLR", "to": "DXB", "date": "2027-01-22", "depart": "22:05", "arrive": "00:40", "airline": "IndiGo",             "price_inr": 16800},
+    {"id": "SQ-511",  "from": "BLR", "to": "SIN", "date": "2027-01-22", "depart": "23:55", "arrive": "06:55", "airline": "Singapore Airlines", "price_inr": 24900},
+    {"id": "6E-1005", "from": "BLR", "to": "SIN", "date": "2027-01-22", "depart": "01:20", "arrive": "08:30", "airline": "IndiGo",             "price_inr": 18200},
+]
+
+HOTELS = {
+    "goa": [
+        {"id": "H-GOA-1", "name": "Sea Breeze Candolim",      "area": "Candolim, 200 m from the beach", "price_inr": 5200, "rating": 4.3},
+        {"id": "H-GOA-2", "name": "Fontainhas Heritage Stay", "area": "Panjim old quarter",             "price_inr": 3800, "rating": 4.6},
+        {"id": "H-GOA-3", "name": "Anjuna Cliff Resort",      "area": "Anjuna, cliff-top",              "price_inr": 9800, "rating": 4.5},
+        {"id": "H-GOA-4", "name": "Palolem Palms Cottages",   "area": "Palolem beach, South Goa",       "price_inr": 4400, "rating": 4.2},
+    ],
+    "dubai": [
+        {"id": "H-DXB-1", "name": "Marina View Hotel", "area": "Dubai Marina", "price_inr": 11200, "rating": 4.4},
+        {"id": "H-DXB-2", "name": "Deira Budget Inn",  "area": "Deira",        "price_inr": 5600,  "rating": 3.9},
+    ],
+    "singapore": [
+        {"id": "H-SIN-1", "name": "Bugis Boutique",     "area": "Bugis",        "price_inr": 12800, "rating": 4.3},
+        {"id": "H-SIN-2", "name": "Little India Lodge", "area": "Little India", "price_inr": 6900,  "rating": 4.0},
+    ],
+}
+
+# DEMO DATA: illustrative only. Real visa rules change; always check the embassy.
+VISA_RULES = {
+    ("india", "goa"):       "Domestic travel. No visa. Carry a government photo ID.",
+    ("india", "dubai"):     "Visa required for most Indian passport holders (e-visa). "
+                            "Some holders of valid US/UK/EU visas may get visa-on-arrival.",
+    ("india", "singapore"): "Visa required. Apply online through an authorised agent, "
+                            "typically 3-5 working days.",
+}
+print(f"{len(FLIGHTS)} flights · {sum(len(v) for v in HOTELS.values())} hotels · {len(VISA_RULES)} visa rules")
+<<<md>>>
+---
+# Part 3: Tools
+
+A **tool** is an ordinary Python function the agent is allowed to call.
+CrewAI's `@tool` decorator turns it into something the LLM can see:
+
+- the **name** you pass to `@tool("...")`
+- the **docstring** becomes the description: this is how the model decides *when* to use it
+- the **type hints** become the arguments the model must fill in
+
+We also record every call in `TOOL_LOG`, so we can see exactly what the agents did.
+<<<code>>>
+TOOL_LOG = []   # (tool name, arguments) for every call, so we can count them later
+
+
+@tool("search_flights")
+def search_flights(origin: str, destination: str, date: str) -> str:
+    """Search available flights between two airports on a date. Returns a JSON list, cheapest first.
+    origin and destination are IATA airport codes, e.g. BLR (Bangalore), GOI (Goa), DXB (Dubai),
+    SIN (Singapore). date is YYYY-MM-DD."""
+    TOOL_LOG.append(("search_flights", f"{origin}->{destination} {date}"))
+    hits = [f for f in FLIGHTS
+            if f["from"] == origin.upper() and f["to"] == destination.upper() and f["date"] == date]
+    if not hits:
+        routes = sorted({f"{f['from']}->{f['to']} on {f['date']}" for f in FLIGHTS})
+        return f"No flights {origin}->{destination} on {date}. Routes we have: {', '.join(routes)}"
+    return json.dumps(sorted(hits, key=lambda f: f["price_inr"]))
+
+
+@tool("search_hotels")
+def search_hotels(city: str, max_price_inr: int = 100000) -> str:
+    """Find hotels in a city (e.g. Goa, Dubai, Singapore), cheapest first, under a nightly budget in INR."""
+    TOOL_LOG.append(("search_hotels", f"{city} <= {max_price_inr}"))
+    options = HOTELS.get(city.strip().lower())
+    if options is None:
+        return f"No hotels for '{city}'. Cities we cover: {', '.join(c.title() for c in HOTELS)}"
+    fits = [h for h in options if h["price_inr"] <= max_price_inr]
+    if not fits:
+        cheapest = min(h["price_inr"] for h in options)
+        return f"Nothing in {city} under INR {max_price_inr}. Cheapest is INR {cheapest}."
+    return json.dumps(sorted(fits, key=lambda h: h["price_inr"]))
+
+
+@tool("check_visa")
+def check_visa(passport_country: str, destination: str) -> str:
+    """Look up visa requirements for a passport holder (e.g. India) travelling to a destination city."""
+    TOOL_LOG.append(("check_visa", f"{passport_country} -> {destination}"))
+    rule = VISA_RULES.get((passport_country.strip().lower(), destination.strip().lower()))
+    return rule or f"No rule on file for {passport_country} -> {destination}. Advise checking the embassy."
+
+
+def show_tools(since=0):
+    """Print the tool calls made since position `since` in TOOL_LOG."""
+    for name, args in TOOL_LOG[since:]:
+        print(f"  TOOL  {name:<15} {args}")
+    print(f"  ({len(TOOL_LOG) - since} tool call(s))")
+<<<md>>>
+A tool is still just Python. You can call it directly to test it, before any agent touches it:
+<<<code>>>
+print(search_flights.run(origin="BLR", destination="GOI", date="2027-01-22")[:200], "...")
+print("\nWhat the LLM sees:\n", search_flights.description[:300])
+TOOL_LOG.clear()
+<<<md>>>
+---
+# Part 4: Your first agent
+
+A CrewAI **Agent** is described like a person you'd hire:
+
+| Field | What it is | Becomes |
+|---|---|---|
+| `role` | job title | "You are a Flight Specialist" |
+| `goal` | what success looks like | the objective in the system prompt |
+| `backstory` | experience and personality | tone and judgement |
+| `tools` | what it is allowed to use | the tool list sent to the LLM |
+| `llm` | the brain | which model runs it |
+
+A **Task** is the work order: `description` (what to do) and `expected_output` (what "done" looks like).
+A **Crew** puts agents and tasks together, and `kickoff()` runs it.
+<<<code>>>
+flight_agent = Agent(
+    role="Flight Specialist",
+    goal="Find the best-value flight for the traveller's route and date",
+    backstory=("You have booked domestic and international flights out of India for ten years. "
+               "You never quote a flight or a price you have not looked up."),
+    tools=[search_flights],
+    llm=llm,
+    verbose=True,          # print the agent's thinking: Thought, Action, Observation
+)
+
+flight_task = Task(
+    description="Find the cheapest flight from {origin} to {destination} on {date}.",
+    expected_output="One recommended flight: flight id, airline, times and price in INR.",
+    agent=flight_agent,
+)
+
+crew = Crew(agents=[flight_agent], tasks=[flight_task])
+result = await crew.kickoff_async(inputs={"origin": "BLR", "destination": "GOI", "date": "2027-01-22"})
+<<<md>>>
+> **Why `await crew.kickoff_async(...)` and not `crew.kickoff(...)`?**
+> In a plain `.py` script, `crew.kickoff(inputs=...)` is all you need.
+> Jupyter already runs an event loop, and CrewAI 1.x refuses to run synchronously inside one:
+> you get *"Agent execution was invoked synchronously from within a running event loop"*.
+> In notebooks, always use `await crew.kickoff_async(...)`. Same result object.
+<<<code>>>
+print(result.raw)
+show_tools()
+<<<md>>>
+Compare this with Part 1. Same model, very different answer.
+
+The agent did not "know" the price. It **planned** ("I need flight data"), **acted** (called
+`search_flights`), **observed** the result, and only then answered. That is the agent loop:
+
+```
+Thought -> Action (tool) -> Observation -> ... -> Final Answer
+```
+
+> **Notice `{origin}`, `{destination}`, `{date}` in the task.** They are filled from
+> `kickoff(inputs=...)`. The same crew can now plan any route. This is what makes a crew
+> reusable, like a function with parameters.
+<<<md>>>
+---
+# Part 5: A crew of specialists
+
+One agent could do everything. So why split it?
+
+- **Focus:** each agent has a short prompt and only the tools for its job, so it is less likely to get confused.
+- **Reuse:** the Visa Advisor works for any trip, with any other crew.
+- **Debugging:** when the plan is wrong, you can see *which* specialist got it wrong.
+
+Watch the `context=[...]` on the last task. It tells the Lead Concierge to **read the output of
+the other three tasks**. That is how agents pass work to each other in CrewAI.
+<<<code>>>
+def make_agents(verbose=False):
+    flight = Agent(
+        role="Flight Specialist",
+        goal="Find the best-value outbound flight for the traveller's route and date",
+        backstory="Ten years booking flights out of India. You never quote a flight you have not looked up.",
+        tools=[search_flights], llm=new_llm(), verbose=verbose)
+    hotel = Agent(
+        role="Hotel Specialist",
+        goal="Find the best-rated hotel that fits the traveller's nightly budget",
+        backstory="You know every neighbourhood. Rating matters, but the budget is a hard limit.",
+        tools=[search_hotels], llm=new_llm(), verbose=verbose)
+    visa = Agent(
+        role="Visa Advisor",
+        goal="Tell the traveller exactly which visa or ID they need",
+        backstory="Careful and precise. You only state rules you have looked up, and you say when to check the embassy.",
+        tools=[check_visa], llm=new_llm(), verbose=verbose)
+    concierge = Agent(
+        role="Lead Travel Concierge",
+        goal="Turn the specialists' findings into one clear, costed trip plan",
+        backstory="You are the traveller's single point of contact. Warm, concise, and exact with numbers.",
+        llm=new_llm(), verbose=verbose)
+    return flight, hotel, visa, concierge
+
+
+def make_tasks(flight, hotel, visa, concierge):
+    t_flight = Task(
+        description="Find the cheapest flight from {origin} to {destination} on {date}.",
+        expected_output="One recommended flight: id, airline, times, price in INR.",
+        agent=flight)
+    t_hotel = Task(
+        description="Find the best-rated hotel in {city} at or under {budget} INR per night.",
+        expected_output="One recommended hotel: name, area, rating, price per night in INR.",
+        agent=hotel)
+    t_visa = Task(
+        description="What does a {passport} passport holder need to travel to {city}?",
+        expected_output="One or two sentences on the visa or ID requirement.",
+        agent=visa)
+    t_plan = Task(
+        description=("Write the trip plan for a traveller going to {city} for {nights} nights. "
+                     "Use ONLY the flight, hotel and visa findings you were given. "
+                     "Total cost = flight price + hotel price x {nights}."),
+        expected_output="A short trip plan: flight, hotel, visa note, and the total cost in INR with the sum shown.",
+        agent=concierge,
+        context=[t_flight, t_hotel, t_visa])   # <- reads the other three tasks' outputs
+    return [t_flight, t_hotel, t_visa, t_plan]
+
+
+def build_crew():
+    """A fresh crew each time, so every run's token count is its own."""
+    agents = make_agents()
+    return Crew(agents=list(agents), tasks=make_tasks(*agents),
+                process=Process.sequential)    # run tasks in the order listed
+
+concierge_crew = build_crew()
+
+goa_trip = {"origin": "BLR", "destination": "GOI", "date": "2027-01-22", "city": "Goa",
+            "nights": 3, "budget": 5000, "passport": "India"}
+
+start = len(TOOL_LOG); t0 = time.time()
+result = await concierge_crew.kickoff_async(inputs=goa_trip)
+result_goa = result
+print(result.raw)
+print()
+show_tools(start)
+print(f"  {time.time() - t0:.0f}s")
+<<<md>>>
+Check the plan against the data in Part 2:
+
+- cheapest BLR→GOI flight on 22 Jan: **QP-1375, Akasa Air, ₹3,890**
+- best-rated Goa hotel under ₹5,000: **Fontainhas Heritage Stay, 4.6★, ₹3,800**
+- 3 nights: 3,890 + 3 × 3,800 = **₹15,290**
+
+**Now read the tool log.** How many tools were called: 3, or 2? In one rehearsal run the Visa
+Advisor answered Goa **without calling `check_visa`**. It "knew" Goa is domestic. Right answer,
+but no lookup: a tool is an *option* the agent may take, not a guarantee. When a lookup is
+mandatory (prices, visa rules), you check it in code, or you don't give the agent a choice.
+
+If the numbers match, the specialists did their job. If the total is wrong, it was the
+concierge's arithmetic, not a tool. LLMs are not calculators (we fix that in Part 7).
+<<<md>>>
+## Inside the result
+
+`kickoff()` returns a `CrewOutput`. It keeps every task's output, not just the last one,
+and how many tokens the whole crew used.
+<<<code>>>
+for t in result.tasks_output:
+    print(f"[{t.agent}]\n  {t.raw[:160]}\n")
+
+u = result.token_usage
+print(f"tokens: {u.total_tokens:,} total ({u.prompt_tokens:,} prompt + {u.completion_tokens:,} completion)")
+<<<md>>>
+Four agents and a few thousand tokens, for one trip plan.
+Remember this number: tomorrow it matters a lot.
+<<<md>>>
+---
+# Part 6: Same crew, different trip
+
+The crew is a template. Change the inputs and it plans Dubai. Now the Visa Advisor has real work.
+<<<code>>>
+dubai_trip = {"origin": "BLR", "destination": "DXB", "date": "2027-01-22", "city": "Dubai",
+              "nights": 4, "budget": 8000, "passport": "India"}
+
+start = len(TOOL_LOG)
+result = await build_crew().kickoff_async(inputs=dubai_trip)
+print(result.raw)
+print()
+show_tools(start)
+<<<md>>>
+Expected from the data: flight **6E-1485 at ₹16,800**, hotel **Deira Budget Inn at ₹5,600**
+(the Marina is over budget), and a **visa required** note. Total 16,800 + 4 × 5,600 = **₹39,200**.
+<<<md>>>
+---
+# Part 7: Structured output
+
+A paragraph of text is fine for a human, but your app needs fields it can trust:
+a price to show in the UI, a flight id to book. Give the final task a **Pydantic model**
+as `output_pydantic`, and CrewAI returns a typed object.
+
+And because LLMs are bad at arithmetic, we let **code** compute the total, not the model.
+<<<code>>>
+from pydantic import BaseModel, Field
+
+
+class TripPlan(BaseModel):
+    destination: str
+    flight_id: str
+    flight_price_inr: int
+    hotel_name: str
+    hotel_price_per_night_inr: int
+    nights: int
+    visa_note: str
+    summary: str = Field(description="Two friendly sentences for the traveller")
+
+
+agents = make_agents()
+tasks = make_tasks(*agents)
+tasks[-1].output_pydantic = TripPlan       # only the final task needs a schema
+tasks[-1].expected_output = "The trip plan as structured fields."
+
+structured_crew = Crew(agents=list(agents), tasks=tasks, process=Process.sequential)
+result = await structured_crew.kickoff_async(inputs=goa_trip)
+
+plan: TripPlan = result.pydantic
+print(plan.model_dump_json(indent=2))
+
+total = plan.flight_price_inr + plan.hotel_price_per_night_inr * plan.nights   # code does the maths
+print(f"\nTotal computed in Python: INR {total:,}")
+<<<md>>>
+Compare the `summary` sentence with the Python total. In one rehearsal run the summary said
+**₹15,590** while the fields add up to **₹15,290**. The model copied every field correctly and
+then did the sum wrong in prose.
+
+Rule of thumb: **the LLM chooses, the code counts.**
+<<<md>>>
+---
+# Part 8: Hierarchical process (a manager agent)
+
+So far *we* decided the order: flight, hotel, visa, plan. That is `Process.sequential`.
+
+With `Process.hierarchical`, CrewAI adds a **manager agent**. The manager reads the goal,
+decides which specialist to ask, checks their answers, and can ask again.
+More flexible, but more LLM calls. Let's measure.
+<<<code>>>
+flight, hotel, visa, _ = make_agents()
+
+manager_task = Task(
+    description=("Plan a {nights}-night trip from {origin} to {city} on {date} for a {passport} passport holder. "
+                 "Hotel budget {budget} INR per night. Find the flight, the hotel and the visa rule, "
+                 "then write the plan with a total cost."),
+    expected_output="A short trip plan: flight, hotel, visa note and total cost in INR.",
+)  # no agent: the manager decides who does what
+
+managed_crew = Crew(
+    agents=[flight, hotel, visa],
+    tasks=[manager_task],
+    process=Process.hierarchical,
+    manager_llm=new_llm(),
+)
+
+start = len(TOOL_LOG); t0 = time.time()
+managed = await managed_crew.kickoff_async(inputs=goa_trip)
+print(managed.raw)
+print()
+show_tools(start)
+mu = managed.token_usage
+seq = result_goa.token_usage.total_tokens
+print(f"  sequential  : {seq:,} tokens")
+print(f"  hierarchical: {mu.total_tokens:,} tokens  ({mu.total_tokens / seq:.1f}x) · {time.time() - t0:.0f}s")
+<<<md>>>
+Compare with the sequential run in Part 5. A manager usually costs **more tokens** for the same
+answer, because every delegation is an extra conversation. In our saved run it used **1.7x** the
+tokens, and look at the tool log: **the manager never asked the Visa Advisor**. The visa note in
+the plan came from the model's own knowledge. Delegation is the manager's choice, too.
+
+| | Sequential | Hierarchical |
+|---|---|---|
+| who decides the order | you | the manager LLM |
+| predictable | yes | less |
+| cost | lower | higher |
+| use when | the steps are known | the steps depend on what you find |
+
+For a travel desk the steps are known, so **sequential** is the right default.
+<<<md>>>
+---
+# Part 9: What you built, and what it can't do
+
+You built a **single-pass multi-agent app**:
+
+```
+inputs (origin, city, date, nights, budget, passport)
+   -> Flight Specialist  -> search_flights
+   -> Hotel Specialist   -> search_hotels
+   -> Visa Advisor       -> check_visa
+   -> Lead Concierge     (reads all three)  -> trip plan
+```
+
+It is a **function**: same inputs, (almost) same plan. That's what CrewAI is very good at.
+
+Now imagine the traveller replies:
+
+> *"Looks good, but can you find a cheaper hotel?"*
+
+What is "cheaper" relative to? Which trip? The crew has already finished. It doesn't know there
+*was* a previous answer. **That is tomorrow's session.**
+<<<code>>>
+# A preview of tomorrow: send the follow-up as a new kickoff. What can it possibly do?
+followup = await build_crew().kickoff_async(inputs={
+    "origin": "?", "destination": "?", "date": "?", "city": "?", "nights": "?",
+    "budget": "cheaper than before", "passport": "India"})
+print(followup.raw[:600])
+<<<md>>>
+---
+# Exercises
+
+1. **Add a fifth specialist.** A *Local Guide* agent with a `things_to_do(city)` tool (make up
+   three activities per city). Add its task to the concierge's `context`.
+2. **Break a tool on purpose.** Make `search_hotels` return `"Service unavailable"`. What does the
+   Hotel Specialist do? What does the concierge write? (Hint: does anyone admit it failed?)
+3. **Change the backstory** of the Hotel Specialist to *"You love luxury and think budgets are
+   flexible."* Run Goa again. Does it still respect ₹5,000? What does this tell you about
+   instructions vs enforcement?
+4. **Singapore:** plan a 2-night Singapore trip with a ₹6,000 budget. No hotel fits. What happens?
+5. **Count the cost.** Run the sequential crew three times. Do the tokens and the plan change between runs?

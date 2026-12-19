@@ -1,0 +1,5 @@
+# Week 14 · CrewAI. Install into its own venv (see README), not Anaconda base.
+crewai==1.15.54          # pinned: APIs (memory, flows, kickoff in Jupyter) change between releases
+python-dotenv>=1.0
+ipykernel>=6             # to register the "Week 14 · CrewAI" Jupyter kernel
+python-pptx>=1.0         # only to rebuild the deck
